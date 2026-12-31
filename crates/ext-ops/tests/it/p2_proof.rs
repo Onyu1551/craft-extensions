@@ -19,7 +19,7 @@ use craft_ext_ops::grant::{GrantGeneration, GrantLookup, GrantRecord, Interactio
 use craft_ext_ops::handle::{DocHandle, DocId, DocRevision, ObjectHandle};
 use craft_ext_ops::id::{ContributionId, OpId};
 use craft_ext_ops::invocation::{CapturedScope, Invocation, TxnId};
-use craft_ext_ops::job::{JobId, JobProgress, JobRecord, JobState};
+use craft_ext_ops::job::{JobId, JobRecord};
 use craft_ext_ops::permission::{CapabilitySet, MachinePolicy, Permission};
 use craft_ext_ops::principal::{OriginChain, PluginPrincipal, Principal};
 use serde::Deserialize;
@@ -47,6 +47,8 @@ enum MockEffect {
 struct MockHost {
     now_ms: u64,
     cancelled: bool,
+    cancelled_deadlines: BTreeSet<u64>,
+    fail_begin_txn: bool,
     grants: GrantStore,
     host_caps: CapabilitySet,
     policy: MachinePolicy,
@@ -68,6 +70,8 @@ impl MockHost {
         Self {
             now_ms: 100,
             cancelled: false,
+            cancelled_deadlines: BTreeSet::new(),
+            fail_begin_txn: false,
             grants: GrantStore::default(),
             host_caps: CapabilitySet::from_iter([
                 Permission::parse("document.read.all").unwrap(),
@@ -116,8 +120,8 @@ impl DispatchHost for MockHost {
         self.now_ms
     }
 
-    fn is_cancelled(&self, _inv: &Invocation) -> bool {
-        self.cancelled
+    fn is_cancelled(&self, inv: &Invocation) -> bool {
+        self.cancelled || inv.deadline_ms().is_some_and(|d| self.cancelled_deadlines.contains(&d))
     }
 
     fn grants(&self) -> &dyn GrantLookup {
@@ -138,6 +142,9 @@ impl DispatchHost for MockHost {
 
     fn begin_transaction(&mut self, label: &str, _origin: &Principal) -> Result<TxnId, OpError> {
         self.begin_txn_calls += 1;
+        if self.fail_begin_txn {
+            return Err(OpError::TransactionFailed("transaction store busy".to_string()));
+        }
         self.txn_labels.push(label.to_string());
         self.timeline.push(format!("begin:{label}"));
         let id = TxnId(self.next_txn);
@@ -248,19 +255,13 @@ impl JsonOpHandler<MockHost> for MockEditJsonOp {
             dispatcher.queue_effect(eff.clone());
         }
         if self.queue_job {
-            dispatcher.queue_job(JobRecord {
-                id: JobId(0),
-                owner: inv.principal().clone(),
-                origin: inv.origin().clone(),
-                op: self.desc.id().clone(),
-                scope: inv.scope().clone(),
-                base_docs: vec![DocHandle::new(DocId(1), DocRevision(5))],
-                required_caps: CapabilitySet::from_iter([self.required_perm.clone()]),
-                state: JobState::Queued,
-                progress: JobProgress::new(Some(0.0), None).unwrap(),
-                outputs: Vec::new(),
-                error: None,
-            });
+            dispatcher.queue_job(JobRecord::for_invocation(
+                JobId(0),
+                inv,
+                self.desc.id().clone(),
+                vec![DocHandle::new(DocId(1), DocRevision(5))],
+                CapabilitySet::from_iter([self.required_perm.clone()]),
+            ));
         }
         if let Some(ref ev) = self.emit_event {
             dispatcher.emit_event(ev.clone());
@@ -530,19 +531,7 @@ impl TypedOp<MockHost> for SwallowingOuterTypedOp {
 
     fn execute(&self, dispatcher: &mut Dispatcher<MockHost>, inv: &Invocation, _args: Self::Args) -> Result<&'static str, OpError> {
         dispatcher.queue_effect(MockEffect::Ok("must-not-run".to_string()));
-        dispatcher.queue_job(JobRecord {
-            id: JobId(0),
-            owner: inv.principal().clone(),
-            origin: inv.origin().clone(),
-            op: self.desc.id().clone(),
-            scope: inv.scope().clone(),
-            base_docs: vec![],
-            required_caps: CapabilitySet::empty(),
-            state: JobState::Queued,
-            progress: JobProgress::new(Some(0.0), None).unwrap(),
-            outputs: Vec::new(),
-            error: None,
-        });
+        dispatcher.queue_job(JobRecord::for_invocation(JobId(0), inv, self.desc.id().clone(), vec![], CapabilitySet::empty()));
         dispatcher.emit_event("must-not-emit".to_string());
 
         // Invoke nested Edit that fails, and deliberately SWALLOW its Err!
@@ -1322,4 +1311,335 @@ fn batch_poisons_and_drops_buffers_even_before_any_edit_txn_opens() {
     let err2 = dispatcher.execute_batch(&inv, &[(&inner_batch_q, br#"{}"#), (&good_q, br#"{}"#)]).unwrap_err();
     assert!(matches!(err2, OpError::TransactionFailed(_)));
     assert_eq!(dispatcher.host().outbox_effects_run, 0);
+}
+
+struct QuerySwallowBeginTxnFailOp {
+    desc: OpDescriptor,
+    edit_id: OpId,
+}
+
+impl JsonOpHandler<MockHost> for QuerySwallowBeginTxnFailOp {
+    fn descriptor(&self) -> &OpDescriptor {
+        &self.desc
+    }
+
+    fn resolve_json(&self, _raw_args: &[u8]) -> Result<(serde_json::Value, ResolvedRequest), OpError> {
+        Ok((serde_json::json!({}), ResolvedRequest::default()))
+    }
+
+    fn execute_json(
+        &self,
+        dispatcher: &mut Dispatcher<MockHost>,
+        inv: &Invocation,
+        _parsed: serde_json::Value,
+    ) -> Result<serde_json::Value, OpError> {
+        dispatcher.queue_effect(MockEffect::Ok("must-not-flush-after-begin-txn-fail".to_string()));
+        let _swallowed = dispatcher.execute_json(inv, &self.edit_id, br#"{"doc_id":1,"doc_rev":5,"object_id":10}"#);
+        Ok(serde_json::json!({"swallowed": true}))
+    }
+}
+
+#[test]
+fn begin_transaction_failure_poisons_batch_even_when_swallowed() {
+    let mut host = MockHost::new();
+    host.fail_begin_txn = true;
+    let mut dispatcher = Dispatcher::new(host);
+
+    let edit_id = OpId::new("layer.rename").unwrap();
+    let swallow_id = OpId::new("query.swallow_begin").unwrap();
+
+    dispatcher
+        .register_json(Arc::new(MockEditJsonOp {
+            desc: OpDescriptor::new(
+                edit_id.clone(),
+                "Rename Layer",
+                OpKind::Edit,
+                Marking::Normal,
+                Exposure::default_for(Marking::Normal, true, true, true),
+                Interaction::None,
+                OpVersion::new(Version::new(1, 0, 0)),
+            )
+            .unwrap(),
+            required_perm: Permission::parse("document.edit.selection").unwrap(),
+            available: true,
+            availability_calls: Arc::new(AtomicUsize::new(0)),
+            handler_calls: Arc::new(AtomicUsize::new(0)),
+            queue_effect: None,
+            queue_job: false,
+            emit_event: None,
+        }))
+        .unwrap();
+
+    dispatcher
+        .register_json(Arc::new(QuerySwallowBeginTxnFailOp {
+            desc: OpDescriptor::new(
+                swallow_id.clone(),
+                "Swallow Begin Fail",
+                OpKind::Query,
+                Marking::Normal,
+                Exposure::default_for(Marking::Normal, true, true, true),
+                Interaction::None,
+                OpVersion::new(Version::new(1, 0, 0)),
+            )
+            .unwrap(),
+            edit_id,
+        }))
+        .unwrap();
+
+    let inv = Invocation::new(Principal::Gui, OriginChain::empty(), CapturedScope::default());
+    let err = dispatcher.execute_batch(&inv, &[(&swallow_id, br#"{}"#)]).unwrap_err();
+    assert!(matches!(err, OpError::TransactionFailed(_)));
+    assert_eq!(dispatcher.host().outbox_effects_run, 0);
+}
+
+struct EditWithFailingNestedBatchOp {
+    desc: OpDescriptor,
+    fail_query_id: OpId,
+    swallow: bool,
+}
+
+impl TypedOp<MockHost> for EditWithFailingNestedBatchOp {
+    type Args = ();
+    type Result = ();
+
+    fn descriptor(&self) -> &OpDescriptor {
+        &self.desc
+    }
+
+    fn resolve(&self, _args: &Self::Args) -> Result<ResolvedRequest, OpError> {
+        Ok(ResolvedRequest::default())
+    }
+
+    fn execute(&self, dispatcher: &mut Dispatcher<MockHost>, inv: &Invocation, _args: Self::Args) -> Result<(), OpError> {
+        let res = dispatcher.execute_batch(inv, &[(&self.fail_query_id, br#"{}"#)]);
+        if self.swallow { Ok(()) } else { res.map(|_| ()) }
+    }
+}
+
+#[test]
+fn standalone_edit_with_failing_nested_batch_does_not_poison_next_batch() {
+    let mut dispatcher = Dispatcher::new(MockHost::new());
+    let fail_q = OpId::new("query.fail").unwrap();
+    let good_q = OpId::new("query.good").unwrap();
+
+    dispatcher
+        .register_json(Arc::new(AlwaysFailJsonOp {
+            desc: OpDescriptor::new(
+                fail_q.clone(),
+                "Fail Query",
+                OpKind::Query,
+                Marking::Normal,
+                Exposure::default_for(Marking::Normal, true, true, true),
+                Interaction::None,
+                OpVersion::new(Version::new(1, 0, 0)),
+            )
+            .unwrap(),
+        }))
+        .unwrap();
+
+    dispatcher
+        .register_json(Arc::new(GoodEffectQueryOp {
+            desc: OpDescriptor::new(
+                good_q.clone(),
+                "Good Query",
+                OpKind::Query,
+                Marking::Normal,
+                Exposure::default_for(Marking::Normal, true, true, true),
+                Interaction::None,
+                OpVersion::new(Version::new(1, 0, 0)),
+            )
+            .unwrap(),
+        }))
+        .unwrap();
+
+    let inv = Invocation::new(Principal::Gui, OriginChain::empty(), CapturedScope::default());
+
+    // Path 1: outer Edit propagates nested batch error -> rollback_top_level_txn.
+    let edit_propagate = EditWithFailingNestedBatchOp {
+        desc: OpDescriptor::new(
+            OpId::new("layer.outer_propagate").unwrap(),
+            "Outer Propagate",
+            OpKind::Edit,
+            Marking::Normal,
+            Exposure::default_for(Marking::Normal, true, true, true),
+            Interaction::None,
+            OpVersion::new(Version::new(1, 0, 0)),
+        )
+        .unwrap(),
+        fail_query_id: fail_q.clone(),
+        swallow: false,
+    };
+    assert!(dispatcher.execute_typed(&inv, &edit_propagate, ()).is_err());
+
+    // Next unrelated execute_batch MUST succeed on the first try (no stale batch_poisoned).
+    let next1 = dispatcher.execute_batch(&inv, &[(&good_q, br#"{}"#)]).expect("subsequent unrelated batch must not see stale poison after rollback");
+    assert_eq!(next1.step_results.len(), 1);
+
+    // Path 2: outer Edit swallows nested batch error -> commit_top_level_txn poisoned rollback.
+    let edit_swallow = EditWithFailingNestedBatchOp {
+        desc: OpDescriptor::new(
+            OpId::new("layer.outer_swallow").unwrap(),
+            "Outer Swallow",
+            OpKind::Edit,
+            Marking::Normal,
+            Exposure::default_for(Marking::Normal, true, true, true),
+            Interaction::None,
+            OpVersion::new(Version::new(1, 0, 0)),
+        )
+        .unwrap(),
+        fail_query_id: fail_q,
+        swallow: true,
+    };
+    assert!(matches!(dispatcher.execute_typed(&inv, &edit_swallow, ()), Err(OpError::TransactionFailed(_))));
+
+    // Next unrelated execute_batch MUST also succeed on the first try.
+    let next2 =
+        dispatcher.execute_batch(&inv, &[(&good_q, br#"{}"#)]).expect("subsequent unrelated batch must not see stale poison after poisoned commit");
+    assert_eq!(next2.step_results.len(), 1);
+}
+
+struct NestedCancelledOp {
+    desc: OpDescriptor,
+    inner: TypedTransformOp,
+}
+
+impl TypedOp<MockHost> for NestedCancelledOp {
+    type Args = ();
+    type Result = ();
+
+    fn descriptor(&self) -> &OpDescriptor {
+        &self.desc
+    }
+
+    fn resolve(&self, _args: &Self::Args) -> Result<ResolvedRequest, OpError> {
+        Ok(ResolvedRequest::default())
+    }
+
+    fn execute(&self, dispatcher: &mut Dispatcher<MockHost>, _inv: &Invocation, _args: Self::Args) -> Result<(), OpError> {
+        let nested_inv = Invocation::new(Principal::Gui, OriginChain::empty(), CapturedScope::default()).with_deadline_ms(400);
+        dispatcher.execute_typed(&nested_inv, &self.inner, (1, 2))?;
+        dispatcher.queue_effect(MockEffect::Ok("must-not-run-after-nested-cancel".to_string()));
+        // Only the nested invocation (deadline 400) is marked cancelled before commit.
+        dispatcher.host_mut().cancelled_deadlines.insert(400);
+        Ok(())
+    }
+}
+
+#[test]
+fn cancelled_nested_invocation_rolls_back_outer_commit() {
+    let mut dispatcher = Dispatcher::new(MockHost::new());
+    let op = NestedCancelledOp {
+        desc: OpDescriptor::new(
+            OpId::new("layer.outer_cancel").unwrap(),
+            "Outer Cancel",
+            OpKind::Edit,
+            Marking::Normal,
+            Exposure::default_for(Marking::Normal, true, true, true),
+            Interaction::None,
+            OpVersion::new(Version::new(1, 0, 0)),
+        )
+        .unwrap(),
+        inner: TypedTransformOp {
+            desc: OpDescriptor::new(
+                OpId::new("layer.inner_cancel").unwrap(),
+                "Inner Cancel",
+                OpKind::Edit,
+                Marking::Normal,
+                Exposure::default_for(Marking::Normal, true, true, true),
+                Interaction::None,
+                OpVersion::new(Version::new(1, 0, 0)),
+            )
+            .unwrap(),
+        },
+    };
+    let outer_inv = Invocation::new(Principal::Gui, OriginChain::empty(), CapturedScope::default()).with_deadline_ms(500);
+    let err = dispatcher.execute_typed(&outer_inv, &op, ()).unwrap_err();
+    assert_eq!(err, OpError::Cancelled);
+    assert_eq!(dispatcher.host().commit_txn_calls, 0);
+    assert_eq!(dispatcher.host().rollback_txn_calls, 1);
+    assert_eq!(dispatcher.host().outbox_effects_run, 0);
+}
+
+struct MidFlightNarrowHostCapsOp {
+    desc: OpDescriptor,
+    narrow_to_selection: bool,
+    advance_rev: bool,
+}
+
+impl TypedOp<MockHost> for MidFlightNarrowHostCapsOp {
+    type Args = ();
+    type Result = ();
+
+    fn descriptor(&self) -> &OpDescriptor {
+        &self.desc
+    }
+
+    fn resolve(&self, _args: &Self::Args) -> Result<ResolvedRequest, OpError> {
+        Ok(ResolvedRequest {
+            required_caps: CapabilitySet::from_iter([Permission::parse("document.edit.selection").unwrap()]),
+            target_docs: vec![DocHandle::new(DocId(1), DocRevision(5))],
+            target_objects: vec![ObjectHandle::new(DocId(1), 99, DocRevision(5))],
+            ..ResolvedRequest::default()
+        })
+    }
+
+    fn execute(&self, dispatcher: &mut Dispatcher<MockHost>, _inv: &Invocation, _args: Self::Args) -> Result<(), OpError> {
+        dispatcher.queue_effect(MockEffect::Ok("narrowed-cap-effect".to_string()));
+        if self.advance_rev {
+            dispatcher.host_mut().revs.insert(DocId(1), DocRevision(6));
+        }
+        if self.narrow_to_selection {
+            dispatcher.host_mut().host_caps = CapabilitySet::from_iter([Permission::parse("document.edit.selection").unwrap()]);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn pre_commit_rechecks_document_and_object_targets_on_narrowed_host_caps() {
+    let scope = CapturedScope {
+        doc: Some(DocHandle::new(DocId(1), DocRevision(5))),
+        open_docs: BTreeSet::from([DocId(1)]),
+        selection: BTreeSet::from([ObjectHandle::new(DocId(1), 10, DocRevision(5))]),
+        ..CapturedScope::default()
+    };
+
+    // Case 1: Host narrows host_caps from document.edit.current -> document.edit.selection mid-flight.
+    // Object 99 is outside selection [10], so pre-commit MUST reject with OutOfScope and roll back.
+    let mut host = MockHost::new();
+    host.host_caps = CapabilitySet::from_iter([Permission::parse("document.edit.current").unwrap()]);
+    host.insert_grant("io.github.ink.grain", &["document.edit.current"], 1, false);
+    let mut dispatcher = Dispatcher::new(host);
+    let op_narrow = MidFlightNarrowHostCapsOp {
+        desc: OpDescriptor::new(
+            OpId::new("layer.edit_any").unwrap(),
+            "Edit Layer",
+            OpKind::Edit,
+            Marking::Normal,
+            Exposure::default_for(Marking::Normal, true, true, true),
+            Interaction::None,
+            OpVersion::new(Version::new(1, 0, 0)),
+        )
+        .unwrap(),
+        narrow_to_selection: true,
+        advance_rev: false,
+    };
+    let inv = plugin_inv("io.github.ink.grain", &["document.edit.current"], 1, scope.clone());
+    let err = dispatcher.execute_typed(&inv, &op_narrow, ()).unwrap_err();
+    assert_eq!(err, OpError::Denied(DenyReason::OutOfScope));
+    assert_eq!(dispatcher.host().commit_txn_calls, 0);
+    assert_eq!(dispatcher.host().rollback_txn_calls, 1);
+    assert_eq!(dispatcher.host().outbox_effects_run, 0);
+
+    // Case 2: Control — when host_caps stays document.edit.current and the edit advances Doc(1)'s
+    // revision from 5 to 6 inside the transaction, pre-commit MUST succeed (no spurious stale check).
+    let mut host2 = MockHost::new();
+    host2.host_caps = CapabilitySet::from_iter([Permission::parse("document.edit.current").unwrap()]);
+    host2.insert_grant("io.github.ink.grain", &["document.edit.current"], 1, false);
+    let mut dispatcher2 = Dispatcher::new(host2);
+    let op_advance = MidFlightNarrowHostCapsOp { desc: op_narrow.desc.clone(), narrow_to_selection: false, advance_rev: true };
+    let ok = dispatcher2.execute_typed(&inv, &op_advance, ()).expect("in-txn revision advance must still commit");
+    assert!(ok.committed);
+    assert_eq!(dispatcher2.host().commit_txn_calls, 1);
+    assert_eq!(dispatcher2.host().outbox_effects_run, 1);
 }

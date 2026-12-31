@@ -129,6 +129,8 @@ pub struct JobRecord {
     pub id: JobId,
     pub owner: Principal,
     pub origin: OriginChain,
+    #[serde(default)]
+    pub replayed_by_user: bool,
     pub op: OpId,
     #[serde(default)]
     pub scope: CapturedScope,
@@ -146,8 +148,35 @@ pub struct JobRecord {
 }
 
 impl JobRecord {
-    /// Collects all plugin principals across `origin` and `owner`.
+    /// Builds a queued [`JobRecord`] from an active [`Invocation`], preserving provenance in
+    /// `origin` while carrying forward explicit user replay authority (`replayed_by_user`).
+    pub fn for_invocation(id: JobId, inv: &Invocation, op: OpId, base_docs: Vec<DocHandle>, required_caps: CapabilitySet) -> Self {
+        Self {
+            id,
+            owner: inv.principal().clone(),
+            origin: inv.origin().clone(),
+            replayed_by_user: inv.is_replayed_by_user(),
+            op,
+            scope: inv.scope().clone(),
+            base_docs,
+            required_caps,
+            state: JobState::Queued,
+            progress: JobProgress::default(),
+            outputs: Vec::new(),
+            error: None,
+        }
+    }
+
+    /// Collects all plugin principals governing this job's authorization.
+    ///
+    /// An explicit user replay (`replayed_by_user` with a `Gui` or `Cli` owner) runs under the
+    /// replaying person's authority while keeping `origin` intact for attribution
+    /// (`docs/ARCHITECTURE.md` §7). Plugin or automation owners cannot bypass plugin checks via
+    /// `replayed_by_user`.
     fn job_plugin_principals(&self) -> Vec<&PluginPrincipal> {
+        if self.replayed_by_user && matches!(self.owner, Principal::Gui | Principal::Cli) {
+            return Vec::new();
+        }
         let mut plugins: Vec<&PluginPrincipal> = self.origin.iter().filter_map(Principal::as_plugin).collect();
         if let Some(plugin) = self.owner.as_plugin() {
             plugins.push(plugin);
@@ -395,6 +424,7 @@ mod tests {
             id: JobId(42),
             owner: Principal::Plugin(Box::new(p_b.clone())),
             origin: OriginChain::from_vec(vec![Principal::Plugin(Box::new(p_a.clone()))]).unwrap(),
+            replayed_by_user: false,
             op: OpId::new("timeline.render").unwrap(),
             scope: CapturedScope {
                 doc: Some(DocHandle::new(DocId(1), DocRevision(5))),
@@ -472,6 +502,7 @@ mod tests {
             id: JobId(43),
             owner: Principal::Plugin(Box::new(p_cur)),
             origin: OriginChain::empty(),
+            replayed_by_user: false,
             op: OpId::new("timeline.render").unwrap(),
             scope: CapturedScope {
                 doc: Some(DocHandle::new(DocId(1), DocRevision(5))),
@@ -495,6 +526,7 @@ mod tests {
             id: JobId(44),
             owner: Principal::Plugin(Box::new(p_clip)),
             origin: OriginChain::empty(),
+            replayed_by_user: false,
             op: OpId::new("clipboard.copy").unwrap(),
             scope: CapturedScope { user_initiated_action: false, ..CapturedScope::default() },
             base_docs: vec![],
@@ -505,5 +537,64 @@ mod tests {
             error: None,
         };
         assert_eq!(clip_job.verify_before_commit(&host, &minimal_cancel_inv), Err(OpError::Denied(DenyReason::ClipboardRequiresUserAction)));
+    }
+
+    #[test]
+    fn job_record_preserves_replay_authority_and_blocks_plugin_bypass() {
+        let app = AppId::new("filmcraft").unwrap();
+        let pkg_a = ExtensionId::new("io.github.alpha.one").unwrap();
+        let p_a = plugin(pkg_a.as_str(), &["document.edit.current"], 1);
+
+        // Plugin A's grant is revoked!
+        let mut grants = BTreeMap::new();
+        grants.insert((app, pkg_a), grant("io.github.alpha.one", &["document.edit.current"], 1, true));
+
+        let host = DummyHost {
+            cancelled: false,
+            now_ms: 100,
+            revs: BTreeMap::from([(DocId(1), DocRevision(5))]),
+            grants: DummyGrants(grants),
+            host_caps: CapabilitySet::from_iter([Permission::parse("document.edit.current").unwrap()]),
+            policy: MachinePolicy::default(),
+        };
+
+        let scope = CapturedScope {
+            doc: Some(DocHandle::new(DocId(1), DocRevision(5))),
+            open_docs: std::collections::BTreeSet::from([DocId(1)]),
+            ..CapturedScope::default()
+        };
+        let plugin_origin = OriginChain::from_vec(vec![Principal::Plugin(Box::new(p_a.clone()))]).unwrap();
+        let replay_inv = Invocation::for_replay(Principal::Gui, plugin_origin.clone(), scope.clone()).unwrap();
+
+        // 1. Explicit GUI replay preserves plugin provenance in `origin` but runs under GUI authority
+        //    even after Plugin A's grant has been revoked.
+        let replay_job = JobRecord::for_invocation(
+            JobId(50),
+            &replay_inv,
+            OpId::new("timeline.render").unwrap(),
+            vec![DocHandle::new(DocId(1), DocRevision(5))],
+            CapabilitySet::from_iter([Permission::parse("document.edit.current").unwrap()]),
+        );
+        assert!(replay_job.replayed_by_user);
+        assert_eq!(replay_job.owner, Principal::Gui);
+        assert_eq!(replay_job.origin, plugin_origin);
+        assert_eq!(replay_job.verify_before_commit(&host, &replay_inv), Ok(()));
+
+        // 2. Non-replay [Plugin A] -> Gui (confused deputy) STILL fails closed when Plugin A is revoked.
+        let non_replay_inv = Invocation::new(Principal::Gui, plugin_origin.clone(), scope.clone());
+        let non_replay_job = JobRecord::for_invocation(
+            JobId(51),
+            &non_replay_inv,
+            OpId::new("timeline.render").unwrap(),
+            vec![DocHandle::new(DocId(1), DocRevision(5))],
+            CapabilitySet::from_iter([Permission::parse("document.edit.current").unwrap()]),
+        );
+        assert!(!non_replay_job.replayed_by_user);
+        assert_eq!(non_replay_job.verify_before_commit(&host, &non_replay_inv), Err(OpError::Denied(DenyReason::GrantRevokedOrStale)));
+
+        // 3. Tampered JobRecord with replayed_by_user=true on a Plugin owner STILL checks Plugin A's grant.
+        let mut tampered = replay_job;
+        tampered.owner = Principal::Plugin(Box::new(p_a));
+        assert_eq!(tampered.verify_before_commit(&host, &replay_inv), Err(OpError::Denied(DenyReason::GrantRevokedOrStale)));
     }
 }

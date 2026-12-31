@@ -12,16 +12,16 @@
 //! - On commit, post-commit events are dispatched FIRST, followed by fail-fast Outbox flushing whose
 //!   partial-failure details are returned in [`EffectReport`] with `committed: true`.
 
-use crate::auth::{ResolvedRequest, authorize_resolved, check_exposure, check_file_targets_slice};
+use crate::auth::{ResolvedRequest, authorize_resolved, check_document_targets_parts, check_exposure, check_file_targets_slice};
 use crate::descriptor::{DescriptorError, OpDescriptor, OpKind};
 use crate::error::{DenyReason, OpError};
 use crate::grant::{GrantLookup, InteractionStyle, compute_effective_authority, effective_missing_required};
-use crate::handle::{DocId, DocRevision, FileTarget};
+use crate::handle::{DocHandle, DocId, DocRevision, FileTarget, ObjectHandle};
 use crate::id::OpId;
-use crate::invocation::{CapturedScope, Invocation, TxnId, validate_control_json};
+use crate::invocation::{Invocation, TxnId, validate_control_json};
 use crate::job::{JobId, JobRecord};
 use crate::permission::{CapabilitySet, FileAccess, MachinePolicy};
-use crate::principal::{MAX_ORIGIN_DEPTH, PluginPrincipal, Principal};
+use crate::principal::{MAX_ORIGIN_DEPTH, Principal};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -111,12 +111,12 @@ type JsonPreflight<H> = (Arc<dyn JsonOpHandler<H>>, serde_json::Value, ResolvedR
 
 #[derive(Clone)]
 struct PreCommitCheck {
+    invocation: Invocation,
     op_id: OpId,
-    plugins: Vec<PluginPrincipal>,
-    scope: CapturedScope,
     required_caps: CapabilitySet,
+    target_docs: Vec<DocHandle>,
+    target_objects: Vec<ObjectHandle>,
     target_files: Vec<(FileAccess, FileTarget)>,
-    deadline_ms: Option<u64>,
 }
 
 struct ActiveTxn<E, Ev> {
@@ -471,17 +471,20 @@ impl<H: DispatchHost> Dispatcher<H> {
 
     fn capture_pre_commit_check(inv: &Invocation, op_id: &OpId, resolved: &ResolvedRequest) -> PreCommitCheck {
         PreCommitCheck {
+            invocation: inv.clone(),
             op_id: op_id.clone(),
-            plugins: inv.active_plugin_principals().into_iter().cloned().collect(),
-            scope: inv.scope().clone(),
             required_caps: resolved.required_caps.clone(),
+            target_docs: resolved.target_docs.clone(),
+            target_objects: resolved.target_objects.clone(),
             target_files: resolved.target_files.clone(),
-            deadline_ms: inv.deadline_ms(),
         }
     }
 
     fn verify_pre_commit_check(&self, check: &PreCommitCheck) -> Result<(), OpError> {
-        if let Some(deadline) = check.deadline_ms
+        if self.host.is_cancelled(&check.invocation) {
+            return Err(OpError::Cancelled);
+        }
+        if let Some(deadline) = check.invocation.deadline_ms()
             && self.host.now_ms() > deadline
         {
             return Err(OpError::TimedOut);
@@ -490,14 +493,16 @@ impl<H: DispatchHost> Dispatcher<H> {
         if policy.denied_ops.contains(&check.op_id) {
             return Err(OpError::Denied(DenyReason::BlockedByPolicy));
         }
-        if check.plugins.is_empty() {
+        let plugins = check.invocation.active_plugin_principals();
+        if plugins.is_empty() {
             return Ok(());
         }
-        let scope_caps = check.scope.project_capabilities();
+        let scope = check.invocation.scope();
+        let scope_caps = scope.project_capabilities();
         let host_caps = self.host.host_capabilities();
         let grants = self.host.grants();
 
-        for plugin in &check.plugins {
+        for plugin in plugins {
             if plugin.style != InteractionStyle::Session {
                 return Err(OpError::Denied(DenyReason::StyleCannotInvokeOperations));
             }
@@ -515,7 +520,8 @@ impl<H: DispatchHost> Dispatcher<H> {
             if !missing.is_empty() {
                 return Err(OpError::Denied(DenyReason::missing_permissions(&plugin.app, &plugin.package, missing)));
             }
-            check_file_targets_slice(&check.scope, &check.target_files, &effective, policy)?;
+            check_file_targets_slice(scope, &check.target_files, &effective, policy)?;
+            check_document_targets_parts(scope, &check.required_caps, &check.target_docs, &check.target_objects, &effective)?;
         }
         Ok(())
     }
@@ -529,7 +535,13 @@ impl<H: DispatchHost> Dispatcher<H> {
             return Ok(false);
         }
         let label = inv.undo_label(display_name);
-        let txn_id = self.host.begin_transaction(&label, inv.principal())?;
+        let txn_id = match self.host.begin_transaction(&label, inv.principal()) {
+            Ok(id) => id,
+            Err(err) => {
+                self.poison_if_in_txn(&err);
+                return Err(err);
+            }
+        };
         self.active_txn =
             Some(ActiveTxn { id: txn_id, poisoned: false, poison_reason: None, outbox: Vec::new(), events: Vec::new(), commit_checks: vec![check] });
         Ok(true)
@@ -572,12 +584,18 @@ impl<H: DispatchHost> Dispatcher<H> {
             self.host.rollback_transaction(txn.id);
             // txn.outbox and txn.events are dropped without executing.
         }
+        if self.batch_depth == 0 {
+            self.batch_poisoned = None;
+        }
     }
 
     fn commit_top_level_txn(&mut self, inv: &Invocation) -> Result<EffectReport, OpError> {
         let Some(txn) = self.active_txn.take() else {
             return Ok(EffectReport::default());
         };
+        if self.batch_depth == 0 {
+            self.batch_poisoned = None;
+        }
 
         if txn.poisoned {
             self.host.rollback_transaction(txn.id);
