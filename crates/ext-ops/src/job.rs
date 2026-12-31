@@ -1,0 +1,377 @@
+//! Multi-document asynchronous job records and pre-commit verification (`docs/ARCHITECTURE.md` §7 & §18).
+//!
+//! Invariants:
+//! - [`JobProgress`] strictly rejects `NaN`, infinities, and values outside `0.0..=1.0` both at
+//!   construction and during deserialization.
+//! - [`JobRecord::verify_before_commit`] re-checks cancellation, deadline, machine policy, live grants
+//!   for every plugin in `{owner} ∪ origin`, and document revisions for every document in `base_docs`.
+//! - Unknown fields on `JobRecord` are ignored during deserialization for forward compatibility.
+
+use crate::dispatch::DispatchHost;
+use crate::error::{DenyReason, OpError};
+use crate::grant::{InteractionStyle, compute_effective_authority, effective_missing_required};
+use crate::handle::{ArtifactRole, DocHandle};
+use crate::id::OpId;
+use crate::invocation::Invocation;
+use crate::permission::CapabilitySet;
+use crate::principal::{OriginChain, PluginPrincipal, Principal};
+use serde::{Deserialize, Serialize};
+
+/// Opaque job identifier issued by the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct JobId(pub u64);
+
+/// Lifecycle state of an asynchronous job (`docs/ARCHITECTURE.md` §18).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum JobState {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+/// Validated progress snapshot with optional `fraction` in `0.0..=1.0`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct JobProgress {
+    fraction: Option<f32>,
+    message: Option<String>,
+}
+
+impl JobProgress {
+    pub fn new(fraction: Option<f32>, message: Option<String>) -> Result<Self, OpError> {
+        if let Some(value) = fraction
+            && (!value.is_finite() || !(0.0..=1.0).contains(&value))
+        {
+            return Err(OpError::InvalidArguments("job progress fraction must be between 0.0 and 1.0".to_string()));
+        }
+        Ok(Self { fraction, message })
+    }
+
+    pub fn fraction(&self) -> Option<f32> {
+        self.fraction
+    }
+
+    pub fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+}
+
+#[derive(Deserialize)]
+struct RawJobProgress {
+    #[serde(default)]
+    fraction: Option<f32>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for JobProgress {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = RawJobProgress::deserialize(d)?;
+        JobProgress::new(raw.fraction, raw.message).map_err(serde::de::Error::custom)
+    }
+}
+
+/// A single output artifact produced by a completed job.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobOutput {
+    pub role: ArtifactRole,
+    pub description: String,
+}
+
+/// Shared job record across CLI, MCP, attached clients, and plugins (`docs/ARCHITECTURE.md` §18).
+///
+/// Unknown fields are ignored during deserialization for forward compatibility.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JobRecord {
+    pub id: JobId,
+    pub owner: Principal,
+    pub origin: OriginChain,
+    pub op: OpId,
+    #[serde(default)]
+    pub base_docs: Vec<DocHandle>,
+    #[serde(default)]
+    pub required_caps: CapabilitySet,
+    pub state: JobState,
+    #[serde(default)]
+    pub progress: JobProgress,
+    #[serde(default)]
+    pub outputs: Vec<JobOutput>,
+    #[serde(default)]
+    pub error: Option<OpError>,
+}
+
+impl JobRecord {
+    /// Collects all plugin principals across `origin` and `owner`.
+    fn job_plugin_principals(&self) -> Vec<&PluginPrincipal> {
+        let mut plugins: Vec<&PluginPrincipal> = self.origin.iter().filter_map(Principal::as_plugin).collect();
+        if let Some(plugin) = self.owner.as_plugin() {
+            plugins.push(plugin);
+        }
+        plugins
+    }
+
+    /// Re-verifies cancellation, deadline, machine policy, live grants across `{owner} ∪ origin`,
+    /// and every base document revision before committing an asynchronous job's results.
+    pub fn verify_before_commit<H: DispatchHost>(&self, host: &H, inv_for_cancel: &Invocation) -> Result<(), OpError> {
+        if host.is_cancelled(inv_for_cancel) {
+            return Err(OpError::Cancelled);
+        }
+        if let Some(deadline) = inv_for_cancel.deadline_ms()
+            && host.now_ms() > deadline
+        {
+            return Err(OpError::TimedOut);
+        }
+
+        let policy = host.machine_policy();
+        if policy.denied_ops.contains(&self.op) {
+            return Err(OpError::Denied(DenyReason::BlockedByPolicy));
+        }
+
+        let plugins = self.job_plugin_principals();
+        if !plugins.is_empty() {
+            let scope_caps = inv_for_cancel.scope().project_capabilities();
+            let host_caps = host.host_capabilities();
+            let grants = host.grants();
+
+            for plugin in plugins {
+                if plugin.style != InteractionStyle::Session {
+                    return Err(OpError::Denied(DenyReason::StyleCannotInvokeOperations));
+                }
+                let Some(grant) = grants.current_grant(&plugin.app, &plugin.package) else {
+                    return Err(OpError::Denied(DenyReason::GrantRevokedOrStale));
+                };
+                if !grant.is_active_for(plugin.grant_generation, &plugin.release) {
+                    return Err(OpError::Denied(DenyReason::GrantRevokedOrStale));
+                }
+                if !self.required_caps.apply_machine_policy(policy).satisfies(&self.required_caps) {
+                    return Err(OpError::Denied(DenyReason::BlockedByPolicy));
+                }
+                let effective = compute_effective_authority(plugin.style, &plugin.style_imports, &grant, host_caps, &scope_caps, policy);
+                let missing = effective_missing_required(plugin.style, &grant, &effective, &self.required_caps, policy);
+                if !missing.is_empty() {
+                    return Err(OpError::Denied(DenyReason::missing_permissions(&plugin.app, &plugin.package, missing)));
+                }
+            }
+        }
+
+        for doc in &self.base_docs {
+            let Some(current) = host.current_revision(doc.id) else {
+                return Err(OpError::ExecutionFailed("target document is no longer open".to_string()));
+            };
+            doc.check_current(current)?;
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dispatch::DispatchHost;
+    use crate::error::{DenyReason, ExitCode, OpError};
+    use crate::grant::{GrantGeneration, GrantLookup, GrantRecord, InteractionStyle, SourceBinding};
+    use crate::handle::{ArtifactRole, DocHandle, DocId, DocRevision};
+    use crate::id::{ContributionId, OpId};
+    use crate::invocation::{CapturedScope, Invocation, TxnId};
+    use crate::permission::{CapabilitySet, MachinePolicy, Permission};
+    use crate::principal::{OriginChain, PluginPrincipal, Principal};
+    use craft_ext_core::id::{AppId, ExtensionId};
+    use craft_ext_core::tier::Tier;
+    use craft_ext_core::version::Version;
+    use std::collections::BTreeMap;
+
+    struct DummyHost {
+        cancelled: bool,
+        now_ms: u64,
+        revs: BTreeMap<DocId, DocRevision>,
+        grants: DummyGrants,
+        host_caps: CapabilitySet,
+        policy: MachinePolicy,
+    }
+
+    struct DummyGrants(BTreeMap<(AppId, ExtensionId), GrantRecord>);
+
+    impl GrantLookup for DummyGrants {
+        fn current_grant(&self, app: &AppId, package: &ExtensionId) -> Option<GrantRecord> {
+            self.0.get(&(app.clone(), package.clone())).cloned()
+        }
+    }
+
+    impl DispatchHost for DummyHost {
+        type Effect = String;
+        type Event = String;
+
+        fn now_ms(&self) -> u64 {
+            self.now_ms
+        }
+        fn is_cancelled(&self, _inv: &Invocation) -> bool {
+            self.cancelled
+        }
+        fn grants(&self) -> &dyn GrantLookup {
+            &self.grants
+        }
+        fn host_capabilities(&self) -> &CapabilitySet {
+            &self.host_caps
+        }
+        fn machine_policy(&self) -> &MachinePolicy {
+            &self.policy
+        }
+        fn current_revision(&self, doc: DocId) -> Option<DocRevision> {
+            self.revs.get(&doc).copied()
+        }
+        fn begin_transaction(&mut self, _label: &str, _origin: &Principal) -> Result<TxnId, OpError> {
+            Ok(TxnId(1))
+        }
+        fn commit_transaction(&mut self, _txn: TxnId) -> Result<(), OpError> {
+            Ok(())
+        }
+        fn rollback_transaction(&mut self, _txn: TxnId) {}
+        fn run_effect(&mut self, effect: Self::Effect) -> Result<String, OpError> {
+            Ok(effect)
+        }
+        fn enqueue_job(&mut self, job: JobRecord) -> Result<JobId, OpError> {
+            Ok(job.id)
+        }
+        fn emit_post_commit_event(&mut self, _event: Self::Event) {}
+    }
+
+    fn plugin(pkg: &str, perms: &[&str], generation: u64) -> PluginPrincipal {
+        PluginPrincipal {
+            app: AppId::new("filmcraft").unwrap(),
+            package: ExtensionId::new(pkg).unwrap(),
+            release: Version::new(1, 0, 0),
+            contribution: ContributionId::new(&format!("{pkg}/render")).unwrap(),
+            style: InteractionStyle::Session,
+            style_imports: CapabilitySet::from_iter(perms.iter().map(|s| Permission::parse(s).unwrap())),
+            grant_generation: GrantGeneration(generation),
+        }
+    }
+
+    fn grant(pkg: &str, perms: &[&str], generation: u64, revoked: bool) -> GrantRecord {
+        GrantRecord {
+            app: AppId::new("filmcraft").unwrap(),
+            package: ExtensionId::new(pkg).unwrap(),
+            source: SourceBinding::new(Tier::FirstParty, None).unwrap(),
+            permissions: CapabilitySet::from_iter(perms.iter().map(|s| Permission::parse(s).unwrap())),
+            generation: GrantGeneration(generation),
+            granted_release: Version::new(1, 0, 0),
+            granted_at: 1_700_000_000,
+            revoked,
+        }
+    }
+
+    #[test]
+    fn job_progress_rejects_nan_and_out_of_range() {
+        assert!(JobProgress::new(None, None).is_ok());
+        assert!(JobProgress::new(Some(0.0), Some("starting".to_string())).is_ok());
+        assert!(JobProgress::new(Some(0.5), None).is_ok());
+        assert!(JobProgress::new(Some(1.0), Some("done".to_string())).is_ok());
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.01, 1.01] {
+            let err = JobProgress::new(Some(bad), None).unwrap_err();
+            assert_eq!(err.exit_code(), ExitCode::Usage);
+        }
+
+        // Deserialization rejects out-of-range fraction too.
+        assert!(serde_json::from_str::<JobProgress>(r#"{"fraction": 1.5}"#).is_err());
+        assert!(serde_json::from_str::<JobProgress>(r#"{"fraction": -0.1}"#).is_err());
+
+        // JobRecord ignores unknown fields on deserialize.
+        let raw = r#"{
+            "id": 9,
+            "owner": "gui",
+            "origin": [],
+            "op": "export.render",
+            "base_docs": [{"id": 1, "revision": 2}],
+            "required_caps": [],
+            "state": "queued",
+            "progress": {"fraction": 0.25, "message": "working"},
+            "outputs": [{"role": "export.video", "description": "clip.mp4"}],
+            "error": null,
+            "future_job_field": true
+        }"#;
+        let rec: JobRecord = serde_json::from_str(raw).unwrap();
+        assert_eq!(rec.id, JobId(9));
+        assert_eq!(rec.outputs, vec![JobOutput { role: ArtifactRole::new("export.video").unwrap(), description: "clip.mp4".to_string() }]);
+    }
+
+    #[test]
+    fn job_record_verify_before_commit_checks_all_docs_grants_and_policy() {
+        let app = AppId::new("filmcraft").unwrap();
+        let pkg_a = ExtensionId::new("io.github.alpha.one").unwrap();
+        let pkg_b = ExtensionId::new("io.github.beta.two").unwrap();
+        let p_a = plugin(pkg_a.as_str(), &["document.edit.all"], 1);
+        let p_b = plugin(pkg_b.as_str(), &["document.edit.all"], 1);
+
+        let mut grants = BTreeMap::new();
+        grants.insert((app.clone(), pkg_a.clone()), grant(pkg_a.as_str(), &["document.edit.all"], 1, false));
+        grants.insert((app.clone(), pkg_b.clone()), grant(pkg_b.as_str(), &["document.edit.all"], 1, false));
+
+        let mut host = DummyHost {
+            cancelled: false,
+            now_ms: 100,
+            revs: BTreeMap::from([(DocId(1), DocRevision(5)), (DocId(2), DocRevision(8))]),
+            grants: DummyGrants(grants),
+            host_caps: CapabilitySet::from_iter([Permission::parse("document.edit.all").unwrap()]),
+            policy: MachinePolicy::default(),
+        };
+
+        let job = JobRecord {
+            id: JobId(42),
+            owner: Principal::Plugin(Box::new(p_b.clone())),
+            origin: OriginChain::from_vec(vec![Principal::Plugin(Box::new(p_a.clone()))]).unwrap(),
+            op: OpId::new("timeline.render").unwrap(),
+            base_docs: vec![DocHandle::new(DocId(1), DocRevision(5)), DocHandle::new(DocId(2), DocRevision(8))],
+            required_caps: CapabilitySet::from_iter([Permission::parse("document.edit.all").unwrap()]),
+            state: JobState::Running,
+            progress: JobProgress::new(Some(0.9), None).unwrap(),
+            outputs: Vec::new(),
+            error: None,
+        };
+
+        let inv = Invocation::new(
+            Principal::Plugin(Box::new(p_b)),
+            OriginChain::from_vec(vec![Principal::Plugin(Box::new(p_a))]).unwrap(),
+            CapturedScope {
+                doc: Some(DocHandle::new(DocId(1), DocRevision(5))),
+                open_docs: std::collections::BTreeSet::from([DocId(1), DocId(2)]),
+                ..CapturedScope::default()
+            },
+        )
+        .with_deadline_ms(500);
+
+        // Baseline passes.
+        assert_eq!(job.verify_before_commit(&host, &inv), Ok(()));
+
+        // 1. Cancel fails with ExitCode::Cancelled.
+        host.cancelled = true;
+        let err = job.verify_before_commit(&host, &inv).unwrap_err();
+        assert_eq!(err, OpError::Cancelled);
+        assert_eq!(err.exit_code(), ExitCode::Cancelled);
+        host.cancelled = false;
+
+        // 2. Second doc stale fails with StaleDocument (ExitCode::Failed).
+        host.revs.insert(DocId(2), DocRevision(9));
+        let err = job.verify_before_commit(&host, &inv).unwrap_err();
+        assert!(matches!(err, OpError::StaleDocument(s) if s.doc == DocId(2)));
+        assert_eq!(err.exit_code(), ExitCode::Failed);
+        host.revs.insert(DocId(2), DocRevision(8));
+
+        // 3. Policy newly denying the op fails with ExitCode::NotPermittedOrMissingPlugin.
+        host.policy.denied_ops.insert(OpId::new("timeline.render").unwrap());
+        let err = job.verify_before_commit(&host, &inv).unwrap_err();
+        assert_eq!(err, OpError::Denied(DenyReason::BlockedByPolicy));
+        assert_eq!(err.exit_code(), ExitCode::NotPermittedOrMissingPlugin);
+        host.policy.denied_ops.clear();
+
+        // 4. Ancestor plugin grant revoked fails with GrantRevokedOrStale (ExitCode::NotPermittedOrMissingPlugin).
+        host.grants.0.insert((app, pkg_a.clone()), grant(pkg_a.as_str(), &["document.edit.all"], 1, true));
+        let err = job.verify_before_commit(&host, &inv).unwrap_err();
+        assert_eq!(err, OpError::Denied(DenyReason::GrantRevokedOrStale));
+        assert_eq!(err.exit_code(), ExitCode::NotPermittedOrMissingPlugin);
+    }
+}
