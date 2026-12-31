@@ -7,14 +7,14 @@
 //!   for every plugin in `{owner} ∪ origin`, and document revisions for every document in `base_docs`.
 //! - Unknown fields on `JobRecord` are ignored during deserialization for forward compatibility.
 
-use crate::auth::check_document_targets_parts;
+use crate::auth::{check_document_targets_parts, check_file_targets_slice};
 use crate::dispatch::DispatchHost;
 use crate::error::{DenyReason, OpError};
 use crate::grant::{InteractionStyle, compute_effective_authority, effective_missing_required};
-use crate::handle::{ArtifactRole, DocHandle};
+use crate::handle::{ArtifactRole, DocHandle, FileTarget};
 use crate::id::OpId;
 use crate::invocation::{CapturedScope, Invocation};
-use crate::permission::CapabilitySet;
+use crate::permission::{CapabilitySet, FileAccess};
 use crate::principal::{OriginChain, PluginPrincipal, Principal};
 use craft_ext_core::text::{Lines, validate_text};
 use serde::{Deserialize, Serialize};
@@ -137,6 +137,8 @@ pub struct JobRecord {
     #[serde(default)]
     pub base_docs: Vec<DocHandle>,
     #[serde(default)]
+    pub target_files: Vec<(FileAccess, FileTarget)>,
+    #[serde(default)]
     pub required_caps: CapabilitySet,
     pub state: JobState,
     #[serde(default)]
@@ -150,7 +152,14 @@ pub struct JobRecord {
 impl JobRecord {
     /// Builds a queued [`JobRecord`] from an active [`Invocation`], preserving provenance in
     /// `origin` while carrying forward explicit user replay authority (`replayed_by_user`).
-    pub fn for_invocation(id: JobId, inv: &Invocation, op: OpId, base_docs: Vec<DocHandle>, required_caps: CapabilitySet) -> Self {
+    pub fn for_invocation(
+        id: JobId,
+        inv: &Invocation,
+        op: OpId,
+        base_docs: Vec<DocHandle>,
+        target_files: Vec<(FileAccess, FileTarget)>,
+        required_caps: CapabilitySet,
+    ) -> Self {
         Self {
             id,
             owner: inv.principal().clone(),
@@ -159,6 +168,7 @@ impl JobRecord {
             op,
             scope: inv.scope().clone(),
             base_docs,
+            target_files,
             required_caps,
             state: JobState::Queued,
             progress: JobProgress::default(),
@@ -247,6 +257,7 @@ impl JobRecord {
                     return Err(OpError::Denied(DenyReason::missing_permissions(&plugin.app, &plugin.package, missing)));
                 }
                 check_document_targets_parts(&self.scope, &self.required_caps, &self.base_docs, &[], &effective)?;
+                check_file_targets_slice(&self.scope, &self.target_files, &effective, policy)?;
             }
         }
 
@@ -396,6 +407,7 @@ mod tests {
         }"#;
         let rec: JobRecord = serde_json::from_str(raw).unwrap();
         assert_eq!(rec.id, JobId(9));
+        assert!(rec.target_files.is_empty());
         assert_eq!(rec.outputs, vec![JobOutput::new(ArtifactRole::new("export.video").unwrap(), "clip.mp4").unwrap()]);
     }
 
@@ -432,6 +444,7 @@ mod tests {
                 ..CapturedScope::default()
             },
             base_docs: vec![DocHandle::new(DocId(1), DocRevision(5)), DocHandle::new(DocId(2), DocRevision(8))],
+            target_files: vec![],
             required_caps: CapabilitySet::from_iter([Permission::parse("document.edit.all").unwrap()]),
             state: JobState::Running,
             progress: JobProgress::new(Some(0.9), None).unwrap(),
@@ -510,6 +523,7 @@ mod tests {
                 ..CapturedScope::default()
             },
             base_docs: vec![DocHandle::new(DocId(1), DocRevision(5)), DocHandle::new(DocId(2), DocRevision(8))],
+            target_files: vec![],
             required_caps: CapabilitySet::from_iter([Permission::parse("document.edit.current").unwrap()]),
             state: JobState::Running,
             progress: JobProgress::new(Some(0.9), None).unwrap(),
@@ -530,6 +544,7 @@ mod tests {
             op: OpId::new("clipboard.copy").unwrap(),
             scope: CapturedScope { user_initiated_action: false, ..CapturedScope::default() },
             base_docs: vec![],
+            target_files: vec![],
             required_caps: CapabilitySet::from_iter([Permission::parse("clipboard.read").unwrap()]),
             state: JobState::Running,
             progress: JobProgress::new(Some(0.5), None).unwrap(),
@@ -573,6 +588,7 @@ mod tests {
             &replay_inv,
             OpId::new("timeline.render").unwrap(),
             vec![DocHandle::new(DocId(1), DocRevision(5))],
+            vec![],
             CapabilitySet::from_iter([Permission::parse("document.edit.current").unwrap()]),
         );
         assert!(replay_job.replayed_by_user);
@@ -587,6 +603,7 @@ mod tests {
             &non_replay_inv,
             OpId::new("timeline.render").unwrap(),
             vec![DocHandle::new(DocId(1), DocRevision(5))],
+            vec![],
             CapabilitySet::from_iter([Permission::parse("document.edit.current").unwrap()]),
         );
         assert!(!non_replay_job.replayed_by_user);
@@ -596,5 +613,57 @@ mod tests {
         let mut tampered = replay_job;
         tampered.owner = Principal::Plugin(Box::new(p_a));
         assert_eq!(tampered.verify_before_commit(&host, &replay_inv), Err(OpError::Denied(DenyReason::GrantRevokedOrStale)));
+    }
+
+    #[test]
+    fn job_record_verify_before_commit_checks_target_files_independently_of_required_caps() {
+        let app = AppId::new("filmcraft").unwrap();
+        let pkg_a = ExtensionId::new("io.github.alpha.one").unwrap();
+        let p_a = plugin(pkg_a.as_str(), &[], 1);
+
+        let mut grants = BTreeMap::new();
+        grants.insert((app, pkg_a), grant("io.github.alpha.one", &[], 1, false));
+
+        let mut host = DummyHost {
+            cancelled: false,
+            now_ms: 100,
+            revs: BTreeMap::new(),
+            grants: DummyGrants(grants),
+            host_caps: CapabilitySet::empty(),
+            policy: MachinePolicy::default(),
+        };
+
+        let inv = Invocation::new(Principal::Plugin(Box::new(p_a)), OriginChain::empty(), CapturedScope::default());
+
+        // 1. OwnStorage target with empty required_caps passes while policy allows own storage,
+        //    and fails BlockedByPolicy once machine policy disables allow_plugin_own_storage.
+        let own_storage_job = JobRecord::for_invocation(
+            JobId(60),
+            &inv,
+            OpId::new("plugin.export_cache").unwrap(),
+            vec![],
+            vec![(crate::permission::FileAccess::Write, crate::handle::FileTarget::OwnStorage)],
+            CapabilitySet::empty(),
+        );
+        assert_eq!(own_storage_job.verify_before_commit(&host, &inv), Ok(()));
+        host.policy.allow_plugin_own_storage = false;
+        assert_eq!(own_storage_job.verify_before_commit(&host, &inv), Err(OpError::Denied(DenyReason::BlockedByPolicy)));
+        host.policy.allow_plugin_own_storage = true;
+
+        // 2. PickedItem target outside captured scope fails OutOfScope even with empty required_caps.
+        let picked_job = JobRecord::for_invocation(
+            JobId(61),
+            &inv,
+            OpId::new("plugin.write_file").unwrap(),
+            vec![],
+            vec![(crate::permission::FileAccess::Write, crate::handle::FileTarget::PickedItem(crate::handle::FileToken::new("tok_1").unwrap()))],
+            CapabilitySet::empty(),
+        );
+        assert_eq!(picked_job.verify_before_commit(&host, &inv), Err(OpError::Denied(DenyReason::OutOfScope)));
+
+        // 3. Round-trip serialization preserves target_files, and legacy JSON omitting target_files defaults to empty.
+        let json = serde_json::to_string(&own_storage_job).unwrap();
+        let decoded: JobRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.target_files, own_storage_job.target_files);
     }
 }

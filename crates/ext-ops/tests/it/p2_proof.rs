@@ -260,6 +260,7 @@ impl JsonOpHandler<MockHost> for MockEditJsonOp {
                 inv,
                 self.desc.id().clone(),
                 vec![DocHandle::new(DocId(1), DocRevision(5))],
+                vec![],
                 CapabilitySet::from_iter([self.required_perm.clone()]),
             ));
         }
@@ -531,7 +532,7 @@ impl TypedOp<MockHost> for SwallowingOuterTypedOp {
 
     fn execute(&self, dispatcher: &mut Dispatcher<MockHost>, inv: &Invocation, _args: Self::Args) -> Result<&'static str, OpError> {
         dispatcher.queue_effect(MockEffect::Ok("must-not-run".to_string()));
-        dispatcher.queue_job(JobRecord::for_invocation(JobId(0), inv, self.desc.id().clone(), vec![], CapabilitySet::empty()));
+        dispatcher.queue_job(JobRecord::for_invocation(JobId(0), inv, self.desc.id().clone(), vec![], vec![], CapabilitySet::empty()));
         dispatcher.emit_event("must-not-emit".to_string());
 
         // Invoke nested Edit that fails, and deliberately SWALLOW its Err!
@@ -1471,9 +1472,13 @@ fn standalone_edit_with_failing_nested_batch_does_not_poison_next_batch() {
     };
     assert!(dispatcher.execute_typed(&inv, &edit_propagate, ()).is_err());
 
-    // Next unrelated execute_batch MUST succeed on the first try (no stale batch_poisoned).
+    // Next unrelated execute_batch MUST succeed on the first try (no stale batch_poisoned) and deliver its outbox.
     let next1 = dispatcher.execute_batch(&inv, &[(&good_q, br#"{}"#)]).expect("subsequent unrelated batch must not see stale poison after rollback");
     assert_eq!(next1.step_results.len(), 1);
+    assert!(!next1.committed);
+    assert_eq!(next1.effects.outcomes, vec![EffectOutcome::EffectSucceeded("leaked-from-failed-inner-batch".to_string())]);
+    assert!(next1.effects.halted_error.is_none());
+    assert_eq!(dispatcher.host().outbox_effects_run, 1);
 
     // Path 2: outer Edit swallows nested batch error -> commit_top_level_txn poisoned rollback.
     let edit_swallow = EditWithFailingNestedBatchOp {
@@ -1492,10 +1497,14 @@ fn standalone_edit_with_failing_nested_batch_does_not_poison_next_batch() {
     };
     assert!(matches!(dispatcher.execute_typed(&inv, &edit_swallow, ()), Err(OpError::TransactionFailed(_))));
 
-    // Next unrelated execute_batch MUST also succeed on the first try.
+    // Next unrelated execute_batch MUST also succeed on the first try and deliver its outbox.
     let next2 =
         dispatcher.execute_batch(&inv, &[(&good_q, br#"{}"#)]).expect("subsequent unrelated batch must not see stale poison after poisoned commit");
     assert_eq!(next2.step_results.len(), 1);
+    assert!(!next2.committed);
+    assert_eq!(next2.effects.outcomes, vec![EffectOutcome::EffectSucceeded("leaked-from-failed-inner-batch".to_string())]);
+    assert!(next2.effects.halted_error.is_none());
+    assert_eq!(dispatcher.host().outbox_effects_run, 2);
 }
 
 struct NestedCancelledOp {
