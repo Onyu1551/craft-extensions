@@ -253,6 +253,7 @@ impl JsonOpHandler<MockHost> for MockEditJsonOp {
                 owner: inv.principal().clone(),
                 origin: inv.origin().clone(),
                 op: self.desc.id().clone(),
+                scope: inv.scope().clone(),
                 base_docs: vec![DocHandle::new(DocId(1), DocRevision(5))],
                 required_caps: CapabilitySet::from_iter([self.required_perm.clone()]),
                 state: JobState::Queued,
@@ -534,6 +535,7 @@ impl TypedOp<MockHost> for SwallowingOuterTypedOp {
             owner: inv.principal().clone(),
             origin: inv.origin().clone(),
             op: self.desc.id().clone(),
+            scope: inv.scope().clone(),
             base_docs: vec![],
             required_caps: CapabilitySet::empty(),
             state: JobState::Queued,
@@ -838,4 +840,325 @@ fn typed_gui_hot_path_bypasses_json_and_commits_with_origin_label() {
     assert!(outcome.committed);
     assert_eq!(dispatcher.host().commit_txn_calls, 1);
     assert_eq!(dispatcher.host().txn_labels, vec!["Nudge Layer".to_string()]);
+}
+
+// --- Regression tests for independent security review findings ---
+
+struct QueryWithSideEffectOp {
+    desc: OpDescriptor,
+    inner_edit_id: OpId,
+}
+
+impl JsonOpHandler<MockHost> for QueryWithSideEffectOp {
+    fn descriptor(&self) -> &OpDescriptor {
+        &self.desc
+    }
+
+    fn resolve_json(&self, _raw_args: &[u8]) -> Result<(serde_json::Value, ResolvedRequest), OpError> {
+        Ok((serde_json::json!({}), ResolvedRequest::default()))
+    }
+
+    fn execute_json(
+        &self,
+        dispatcher: &mut Dispatcher<MockHost>,
+        inv: &Invocation,
+        _parsed: serde_json::Value,
+    ) -> Result<serde_json::Value, OpError> {
+        dispatcher.emit_event("query-event-must-wait".to_string());
+        dispatcher.queue_effect(MockEffect::Ok("query-effect-must-wait".to_string()));
+        let _ = dispatcher.execute_json(inv, &self.inner_edit_id, br#"{"doc_id":1,"doc_rev":5,"object_id":10}"#)?;
+        Ok(serde_json::json!({"ok": true}))
+    }
+}
+
+struct SwallowingPoisonJsonOp {
+    desc: OpDescriptor,
+    fail_id: OpId,
+}
+
+impl JsonOpHandler<MockHost> for SwallowingPoisonJsonOp {
+    fn descriptor(&self) -> &OpDescriptor {
+        &self.desc
+    }
+
+    fn resolve_json(&self, _raw_args: &[u8]) -> Result<(serde_json::Value, ResolvedRequest), OpError> {
+        Ok((serde_json::json!({}), ResolvedRequest::default()))
+    }
+
+    fn execute_json(
+        &self,
+        dispatcher: &mut Dispatcher<MockHost>,
+        inv: &Invocation,
+        _parsed: serde_json::Value,
+    ) -> Result<serde_json::Value, OpError> {
+        let _swallowed = dispatcher.execute_json(inv, &self.fail_id, br#"{}"#);
+        Ok(serde_json::json!({"swallowed": true}))
+    }
+}
+
+struct AlwaysFailJsonOp {
+    desc: OpDescriptor,
+}
+
+impl JsonOpHandler<MockHost> for AlwaysFailJsonOp {
+    fn descriptor(&self) -> &OpDescriptor {
+        &self.desc
+    }
+
+    fn resolve_json(&self, _raw_args: &[u8]) -> Result<(serde_json::Value, ResolvedRequest), OpError> {
+        Ok((serde_json::json!({}), ResolvedRequest::default()))
+    }
+
+    fn execute_json(
+        &self,
+        _dispatcher: &mut Dispatcher<MockHost>,
+        _inv: &Invocation,
+        _parsed: serde_json::Value,
+    ) -> Result<serde_json::Value, OpError> {
+        Err(OpError::ExecutionFailed("inner fail".to_string()))
+    }
+}
+
+#[test]
+fn batch_keeps_step1_query_side_effects_atomic_and_short_circuits_on_poison() {
+    let avail_calls = Arc::new(AtomicUsize::new(0));
+    let handler_calls = Arc::new(AtomicUsize::new(0));
+
+    let mut host = MockHost::new();
+    host.insert_grant("io.github.ink.grain", &["document.edit.selection"], 1, false);
+    let mut dispatcher = Dispatcher::new(host);
+
+    let edit_id = OpId::new("layer.edit").unwrap();
+    let query_id = OpId::new("layer.inspect").unwrap();
+    let mgmt_id = OpId::new("plugin.remove").unwrap();
+    let swallow_id = OpId::new("layer.swallow").unwrap();
+    let fail_id = OpId::new("layer.fail").unwrap();
+
+    dispatcher
+        .register_json(Arc::new(MockEditJsonOp {
+            desc: OpDescriptor::new(
+                edit_id.clone(),
+                "Edit Layer",
+                OpKind::Edit,
+                Marking::Normal,
+                Exposure::default_for(Marking::Normal, true, true, true),
+                Interaction::None,
+                OpVersion::new(Version::new(1, 0, 0)),
+            )
+            .unwrap(),
+            required_perm: Permission::parse("document.edit.selection").unwrap(),
+            available: true,
+            availability_calls: Arc::clone(&avail_calls),
+            handler_calls: Arc::clone(&handler_calls),
+            queue_effect: Some(MockEffect::Ok("edit-effect".to_string())),
+            queue_job: false,
+            emit_event: Some("edit-event".to_string()),
+        }))
+        .unwrap();
+
+    dispatcher
+        .register_json(Arc::new(QueryWithSideEffectOp {
+            desc: OpDescriptor::new(
+                query_id.clone(),
+                "Inspect Layer",
+                OpKind::Query,
+                Marking::Normal,
+                Exposure::default_for(Marking::Normal, true, true, true),
+                Interaction::None,
+                OpVersion::new(Version::new(1, 0, 0)),
+            )
+            .unwrap(),
+            inner_edit_id: edit_id.clone(),
+        }))
+        .unwrap();
+
+    dispatcher
+        .register_json(Arc::new(MockEditJsonOp {
+            desc: OpDescriptor::new(
+                mgmt_id.clone(),
+                "Remove Plugin",
+                OpKind::Effect,
+                Marking::Management,
+                Exposure::default_for(Marking::Management, true, true, true),
+                Interaction::None,
+                OpVersion::new(Version::new(1, 0, 0)),
+            )
+            .unwrap(),
+            required_perm: Permission::parse("document.edit.selection").unwrap(),
+            available: true,
+            availability_calls: Arc::clone(&avail_calls),
+            handler_calls: Arc::clone(&handler_calls),
+            queue_effect: None,
+            queue_job: false,
+            emit_event: None,
+        }))
+        .unwrap();
+
+    dispatcher
+        .register_json(Arc::new(SwallowingPoisonJsonOp {
+            desc: OpDescriptor::new(
+                swallow_id.clone(),
+                "Swallow Fail",
+                OpKind::Edit,
+                Marking::Normal,
+                Exposure::default_for(Marking::Normal, true, true, true),
+                Interaction::None,
+                OpVersion::new(Version::new(1, 0, 0)),
+            )
+            .unwrap(),
+            fail_id: fail_id.clone(),
+        }))
+        .unwrap();
+
+    dispatcher
+        .register_json(Arc::new(AlwaysFailJsonOp {
+            desc: OpDescriptor::new(
+                fail_id.clone(),
+                "Always Fail",
+                OpKind::Edit,
+                Marking::Normal,
+                Exposure::default_for(Marking::Normal, true, true, true),
+                Interaction::None,
+                OpVersion::new(Version::new(1, 0, 0)),
+            )
+            .unwrap(),
+        }))
+        .unwrap();
+
+    let scope = CapturedScope {
+        doc: Some(DocHandle::new(DocId(1), DocRevision(5))),
+        open_docs: BTreeSet::from([DocId(1)]),
+        selection: BTreeSet::from([ObjectHandle::new(DocId(1), 10, DocRevision(5))]),
+        ..CapturedScope::default()
+    };
+    let inv = plugin_inv("io.github.ink.grain", &["document.edit.selection"], 1, scope.clone());
+
+    // Case A: Step 1 is a Query that emits an event, queues an effect, and calls nested Edit;
+    // Step 2 is unauthorized -> NOTHING may commit or flush!
+    let err = dispatcher.execute_batch(&inv, &[(&query_id, br#"{}"#), (&mgmt_id, br#"{"doc_id":1,"doc_rev":5,"object_id":10}"#)]).unwrap_err();
+    assert_eq!(err, OpError::Denied(DenyReason::ProtectedOperation));
+    assert_eq!(dispatcher.host().commit_txn_calls, 0);
+    assert_eq!(dispatcher.host().outbox_effects_run, 0);
+    assert_eq!(dispatcher.host().events_emitted, 0);
+
+    // Case B: Step 1 swallows nested failure (poisoning batch txn) -> Step 2 handler MUST NOT run!
+    handler_calls.store(0, Ordering::SeqCst);
+    let err_poison =
+        dispatcher.execute_batch(&inv, &[(&swallow_id, br#"{}"#), (&edit_id, br#"{"doc_id":1,"doc_rev":5,"object_id":10}"#)]).unwrap_err();
+    assert!(matches!(err_poison, OpError::TransactionFailed(_)));
+    assert_eq!(handler_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(dispatcher.host().commit_txn_calls, 0);
+}
+
+struct OwnStorageMidFlightPolicyOp {
+    desc: OpDescriptor,
+}
+
+impl TypedOp<MockHost> for OwnStorageMidFlightPolicyOp {
+    type Args = ();
+    type Result = ();
+
+    fn descriptor(&self) -> &OpDescriptor {
+        &self.desc
+    }
+
+    fn resolve(&self, _args: &Self::Args) -> Result<ResolvedRequest, OpError> {
+        Ok(ResolvedRequest {
+            target_files: vec![(craft_ext_ops::FileAccess::Write, craft_ext_ops::FileTarget::OwnStorage)],
+            ..ResolvedRequest::default()
+        })
+    }
+
+    fn execute(&self, dispatcher: &mut Dispatcher<MockHost>, _inv: &Invocation, _args: Self::Args) -> Result<(), OpError> {
+        dispatcher.queue_effect(MockEffect::Ok("write-own-storage".to_string()));
+        // Mid-flight machine policy blocks own_storage before commit!
+        dispatcher.host_mut().policy.allow_plugin_own_storage = false;
+        Ok(())
+    }
+}
+
+struct NestedTightDeadlineOp {
+    desc: OpDescriptor,
+    inner: TypedTransformOp,
+}
+
+impl TypedOp<MockHost> for NestedTightDeadlineOp {
+    type Args = ();
+    type Result = ();
+
+    fn descriptor(&self) -> &OpDescriptor {
+        &self.desc
+    }
+
+    fn resolve(&self, _args: &Self::Args) -> Result<ResolvedRequest, OpError> {
+        Ok(ResolvedRequest::default())
+    }
+
+    fn execute(&self, dispatcher: &mut Dispatcher<MockHost>, _inv: &Invocation, _args: Self::Args) -> Result<(), OpError> {
+        let nested_inv = Invocation::new(Principal::Gui, OriginChain::empty(), CapturedScope::default()).with_deadline_ms(150);
+        dispatcher.execute_typed(&nested_inv, &self.inner, (1, 2))?;
+        // Clock advances past nested deadline (150) while outer deadline (500) is still valid!
+        dispatcher.host_mut().now_ms = 200;
+        dispatcher.queue_effect(MockEffect::Ok("must-not-run-after-nested-timeout".to_string()));
+        Ok(())
+    }
+}
+
+#[test]
+fn pre_commit_rechecks_target_files_policy_and_nested_deadlines() {
+    // 1. Mid-flight policy blocking OwnStorage aborts commit even when required_caps is empty.
+    let mut host = MockHost::new();
+    host.insert_grant("io.github.ink.grain", &[], 1, false);
+    let mut dispatcher = Dispatcher::new(host);
+    let op = OwnStorageMidFlightPolicyOp {
+        desc: OpDescriptor::new(
+            OpId::new("plugin.save").unwrap(),
+            "Save Settings",
+            OpKind::Edit,
+            Marking::Normal,
+            Exposure::default_for(Marking::Normal, true, true, true),
+            Interaction::None,
+            OpVersion::new(Version::new(1, 0, 0)),
+        )
+        .unwrap(),
+    };
+    let inv = plugin_inv("io.github.ink.grain", &[], 1, CapturedScope::default());
+    let err = dispatcher.execute_typed(&inv, &op, ()).unwrap_err();
+    assert_eq!(err, OpError::Denied(DenyReason::BlockedByPolicy));
+    assert_eq!(dispatcher.host().commit_txn_calls, 0);
+    assert_eq!(dispatcher.host().rollback_txn_calls, 1);
+    assert_eq!(dispatcher.host().outbox_effects_run, 0);
+
+    // 2. Nested call with tighter deadline that expires before outer commit aborts commit with TimedOut.
+    let mut dispatcher2 = Dispatcher::new(MockHost::new());
+    let nested_op = NestedTightDeadlineOp {
+        desc: OpDescriptor::new(
+            OpId::new("layer.outer").unwrap(),
+            "Outer",
+            OpKind::Edit,
+            Marking::Normal,
+            Exposure::default_for(Marking::Normal, true, true, true),
+            Interaction::None,
+            OpVersion::new(Version::new(1, 0, 0)),
+        )
+        .unwrap(),
+        inner: TypedTransformOp {
+            desc: OpDescriptor::new(
+                OpId::new("layer.inner").unwrap(),
+                "Inner",
+                OpKind::Edit,
+                Marking::Normal,
+                Exposure::default_for(Marking::Normal, true, true, true),
+                Interaction::None,
+                OpVersion::new(Version::new(1, 0, 0)),
+            )
+            .unwrap(),
+        },
+    };
+    let outer_inv = Invocation::new(Principal::Gui, OriginChain::empty(), CapturedScope::default()).with_deadline_ms(500);
+    let err_timeout = dispatcher2.execute_typed(&outer_inv, &nested_op, ()).unwrap_err();
+    assert_eq!(err_timeout, OpError::TimedOut);
+    assert_eq!(dispatcher2.host().commit_txn_calls, 0);
+    assert_eq!(dispatcher2.host().rollback_txn_calls, 1);
+    assert_eq!(dispatcher2.host().outbox_effects_run, 0);
 }

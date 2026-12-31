@@ -176,9 +176,12 @@ pub fn compute_effective_authority(
     scoped.apply_machine_policy(policy).normalized()
 }
 
-/// Checks whether a computed effective capability set satisfies `required`, accounting for
-/// always-free `OwnStorage` only when the plugin is an active, non-revoked `Session` plugin and
-/// machine policy permits own storage.
+/// Checks whether a computed effective capability set satisfies `required`.
+///
+/// Always-free `OwnStorage` permissions do not require explicit entries in `grant.permissions`,
+/// `style_imports`, or `host_caps`, but are strictly gated on `style == InteractionStyle::Session`,
+/// `!grant.revoked`, and `policy.allow_plugin_own_storage` (hosts without private storage disable
+/// them via [`MachinePolicy::allow_plugin_own_storage`]).
 pub fn effective_satisfies_required(
     style: InteractionStyle,
     grant: &GrantRecord,

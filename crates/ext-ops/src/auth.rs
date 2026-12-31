@@ -45,6 +45,19 @@ pub fn check_exposure(inv: &Invocation, desc: &OpDescriptor) -> Result<(), OpErr
         }
     }
 
+    if !inv.is_replayed_by_user() {
+        for ancestor in inv.origin().iter() {
+            if let Principal::Automation { management_approved, .. } = ancestor {
+                if !desc.exposure().automation {
+                    return Err(OpError::Denied(DenyReason::NotExposedToCaller));
+                }
+                if desc.marking() == Marking::Management && !*management_approved {
+                    return Err(OpError::Denied(DenyReason::ManagementApprovalRequired));
+                }
+            }
+        }
+    }
+
     match inv.principal() {
         Principal::Plugin(_) => {
             if desc.marking() != Marking::Normal {
@@ -130,8 +143,8 @@ pub fn authorize_resolved(
                 return Err(OpError::Denied(DenyReason::missing_permissions(&plugin.app, &plugin.package, missing)));
             }
 
-            check_document_targets(inv.scope(), resolved, &effective)?;
-            check_file_targets(inv.scope(), resolved, &effective, policy)?;
+            check_document_targets_parts(inv.scope(), &resolved.required_caps, &resolved.target_docs, &resolved.target_objects, &effective)?;
+            check_file_targets_slice(inv.scope(), &resolved.target_files, &effective, policy)?;
             effective_plugin_caps.push(effective);
         }
     }
@@ -198,13 +211,19 @@ fn has_app_scoped_doc_access(effective: &CapabilitySet, access: DocumentAccess, 
     })
 }
 
-fn check_document_targets(scope: &CapturedScope, resolved: &ResolvedRequest, effective: &CapabilitySet) -> Result<(), OpError> {
-    if resolved.target_docs.is_empty() && resolved.target_objects.is_empty() {
+pub(crate) fn check_document_targets_parts(
+    scope: &CapturedScope,
+    required_caps: &CapabilitySet,
+    target_docs: &[DocHandle],
+    target_objects: &[ObjectHandle],
+    effective: &CapabilitySet,
+) -> Result<(), OpError> {
+    if target_docs.is_empty() && target_objects.is_empty() {
         return Ok(());
     }
 
-    let needs_read = resolved.required_caps.iter().any(|p| matches!(p, Permission::Document { access: DocumentAccess::Read, .. }));
-    let needs_edit = resolved.required_caps.iter().any(|p| matches!(p, Permission::Document { access: DocumentAccess::Edit, .. }));
+    let needs_read = required_caps.iter().any(|p| matches!(p, Permission::Document { access: DocumentAccess::Read, .. }));
+    let needs_edit = required_caps.iter().any(|p| matches!(p, Permission::Document { access: DocumentAccess::Edit, .. }));
 
     if !needs_read && !needs_edit {
         return Err(OpError::Denied(DenyReason::OutOfScope));
@@ -216,12 +235,12 @@ fn check_document_targets(scope: &CapturedScope, resolved: &ResolvedRequest, eff
         }
         match widest_general_doc_scope(effective, access) {
             Some(GeneralDocScope::AllOpenDocuments) => {
-                for doc in &resolved.target_docs {
+                for doc in target_docs {
                     if !scope.open_docs.contains(&doc.id) {
                         return Err(OpError::Denied(DenyReason::OutOfScope));
                     }
                 }
-                for obj in &resolved.target_objects {
+                for obj in target_objects {
                     if !scope.open_docs.contains(&obj.doc) {
                         return Err(OpError::Denied(DenyReason::OutOfScope));
                     }
@@ -231,29 +250,29 @@ fn check_document_targets(scope: &CapturedScope, resolved: &ResolvedRequest, eff
                 let Some(cur) = scope.doc else {
                     return Err(OpError::Denied(DenyReason::OutOfScope));
                 };
-                for doc in &resolved.target_docs {
+                for doc in target_docs {
                     if doc.id != cur.id {
                         return Err(OpError::Denied(DenyReason::OutOfScope));
                     }
                 }
-                for obj in &resolved.target_objects {
+                for obj in target_objects {
                     if obj.doc != cur.id {
                         return Err(OpError::Denied(DenyReason::OutOfScope));
                     }
                 }
             }
             Some(GeneralDocScope::Selection) => {
-                if !resolved.target_docs.is_empty() {
+                if !target_docs.is_empty() {
                     let Some(cur) = scope.doc else {
                         return Err(OpError::Denied(DenyReason::OutOfScope));
                     };
-                    for doc in &resolved.target_docs {
+                    for doc in target_docs {
                         if doc.id != cur.id {
                             return Err(OpError::Denied(DenyReason::OutOfScope));
                         }
                     }
                 }
-                for obj in &resolved.target_objects {
+                for obj in target_objects {
                     let in_selection = scope.selection.iter().any(|s| s.doc == obj.doc && s.object == obj.object);
                     if !in_selection {
                         return Err(OpError::Denied(DenyReason::OutOfScope));
@@ -264,14 +283,16 @@ fn check_document_targets(scope: &CapturedScope, resolved: &ResolvedRequest, eff
                 if !has_app_scoped_doc_access(effective, access, scope) {
                     return Err(OpError::Denied(DenyReason::OutOfScope));
                 }
-                let doc_visible = |doc_id| scope.doc.is_some_and(|cur| cur.id == doc_id) || scope.open_docs.contains(&doc_id);
-                for doc in &resolved.target_docs {
-                    if !doc_visible(doc.id) {
+                let Some(cur) = scope.doc else {
+                    return Err(OpError::Denied(DenyReason::OutOfScope));
+                };
+                for doc in target_docs {
+                    if doc.id != cur.id {
                         return Err(OpError::Denied(DenyReason::OutOfScope));
                     }
                 }
-                for obj in &resolved.target_objects {
-                    if !doc_visible(obj.doc) {
+                for obj in target_objects {
+                    if obj.doc != cur.id {
                         return Err(OpError::Denied(DenyReason::OutOfScope));
                     }
                 }
@@ -282,8 +303,13 @@ fn check_document_targets(scope: &CapturedScope, resolved: &ResolvedRequest, eff
     Ok(())
 }
 
-fn check_file_targets(scope: &CapturedScope, resolved: &ResolvedRequest, effective: &CapabilitySet, policy: &MachinePolicy) -> Result<(), OpError> {
-    for (access, target) in &resolved.target_files {
+pub(crate) fn check_file_targets_slice(
+    scope: &CapturedScope,
+    target_files: &[(FileAccess, FileTarget)],
+    effective: &CapabilitySet,
+    policy: &MachinePolicy,
+) -> Result<(), OpError> {
+    for (access, target) in target_files {
         match target {
             FileTarget::PickedItem(token) => {
                 let needed = Permission::Files { access: *access, scope: FileScope::PickedItem };
@@ -403,6 +429,28 @@ mod tests {
 
         let cli = Invocation::new(Principal::Cli, OriginChain::empty(), CapturedScope::default());
         assert_eq!(check_exposure(&cli, &mgmt), Ok(()));
+
+        // Regression (Fix 2): unapproved Automation ancestor cannot escalate through Gui/Cli.
+        let unapproved_auto_origin =
+            OriginChain::from_vec(vec![Principal::Automation { client: ClientId::new("agent").unwrap(), management_approved: false }]).unwrap();
+        let inv_auto_to_gui = Invocation::new(Principal::Gui, unapproved_auto_origin.clone(), CapturedScope::default());
+        assert_eq!(check_exposure(&inv_auto_to_gui, &mgmt), Err(OpError::Denied(DenyReason::ManagementApprovalRequired)));
+
+        let gui_only = OpDescriptor::new(
+            OpId::new("ui.focus").unwrap(),
+            "Focus Panel",
+            OpKind::Query,
+            Marking::Normal,
+            Exposure { gui: true, cli: false, automation: false, plugin: false },
+            Interaction::None,
+            OpVersion::new(Version::new(1, 0, 0)),
+        )
+        .unwrap();
+        assert_eq!(check_exposure(&inv_auto_to_gui, &gui_only), Err(OpError::Denied(DenyReason::NotExposedToCaller)));
+
+        // Explicit user replay overrides Automation ancestor restriction.
+        let inv_auto_replayed = Invocation::for_replay(Principal::Gui, unapproved_auto_origin, CapturedScope::default()).unwrap();
+        assert_eq!(check_exposure(&inv_auto_replayed, &mgmt), Ok(()));
     }
 
     #[test]
@@ -650,5 +698,34 @@ mod tests {
             assert_eq!(err, OpError::InputRequired(vec!["radius".to_string()]));
             assert_eq!(err.exit_code(), ExitCode::InputRequired);
         }
+
+        // 10. Regression (Fix 5): AppScoped without AllOpenDocuments must stay restricted to scope.doc (not other open_docs).
+        let app_scope_perm = "document.edit.app:filmcraft:markers";
+        let host_caps_app = CapabilitySet::from_iter([Permission::parse(app_scope_perm).unwrap()]);
+        let scope_app = CapturedScope {
+            doc: Some(doc1),
+            open_docs: BTreeSet::from([DocId(1), DocId(2)]),
+            app_scopes: BTreeSet::from([crate::id::AppScopeName::new("filmcraft:markers").unwrap()]),
+            ..CapturedScope::default()
+        };
+        grants.0.insert((AppId::new("filmcraft").unwrap(), pkg_a.clone()), make_grant(pkg_a.as_str(), &[app_scope_perm], 2, rel, false));
+        let p_app = make_plugin(pkg_a.as_str(), InteractionStyle::Session, &[app_scope_perm], 2, rel);
+        let inv_app = Invocation::new(Principal::Plugin(Box::new(p_app)), OriginChain::empty(), scope_app);
+        let req_app_cur = ResolvedRequest {
+            required_caps: CapabilitySet::from_iter([Permission::parse(app_scope_perm).unwrap()]),
+            target_docs: vec![doc1],
+            ..ResolvedRequest::default()
+        };
+        assert!(authorize_resolved(&inv_app, &normal, &req_app_cur, &grants, &host_caps_app, &policy).is_ok());
+
+        let req_app_other_open = ResolvedRequest {
+            required_caps: CapabilitySet::from_iter([Permission::parse(app_scope_perm).unwrap()]),
+            target_docs: vec![DocHandle::new(DocId(2), DocRevision(1))],
+            ..ResolvedRequest::default()
+        };
+        assert_eq!(
+            authorize_resolved(&inv_app, &normal, &req_app_other_open, &grants, &host_caps_app, &policy),
+            Err(OpError::Denied(DenyReason::OutOfScope))
+        );
     }
 }

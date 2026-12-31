@@ -7,15 +7,19 @@
 //!   for every plugin in `{owner} ∪ origin`, and document revisions for every document in `base_docs`.
 //! - Unknown fields on `JobRecord` are ignored during deserialization for forward compatibility.
 
+use crate::auth::check_document_targets_parts;
 use crate::dispatch::DispatchHost;
 use crate::error::{DenyReason, OpError};
 use crate::grant::{InteractionStyle, compute_effective_authority, effective_missing_required};
 use crate::handle::{ArtifactRole, DocHandle};
 use crate::id::OpId;
-use crate::invocation::Invocation;
+use crate::invocation::{CapturedScope, Invocation};
 use crate::permission::CapabilitySet;
 use crate::principal::{OriginChain, PluginPrincipal, Principal};
+use craft_ext_core::text::{Lines, validate_text};
 use serde::{Deserialize, Serialize};
+
+const MAX_JOB_TEXT_CHARS: usize = 256;
 
 /// Opaque job identifier issued by the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -47,6 +51,11 @@ impl JobProgress {
         {
             return Err(OpError::InvalidArguments("job progress fraction must be between 0.0 and 1.0".to_string()));
         }
+        if let Some(ref text) = message
+            && validate_text(text, MAX_JOB_TEXT_CHARS, Lines::One).is_err()
+        {
+            return Err(OpError::InvalidArguments("job progress message contains text that is not allowed".to_string()));
+        }
         Ok(Self { fraction, message })
     }
 
@@ -75,10 +84,41 @@ impl<'de> Deserialize<'de> for JobProgress {
 }
 
 /// A single output artifact produced by a completed job.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct JobOutput {
-    pub role: ArtifactRole,
-    pub description: String,
+    role: ArtifactRole,
+    description: String,
+}
+
+impl JobOutput {
+    pub fn new(role: ArtifactRole, description: impl Into<String>) -> Result<Self, OpError> {
+        let description = description.into();
+        if validate_text(&description, MAX_JOB_TEXT_CHARS, Lines::One).is_err() {
+            return Err(OpError::InvalidArguments("job output description contains text that is not allowed".to_string()));
+        }
+        Ok(Self { role, description })
+    }
+
+    pub fn role(&self) -> &ArtifactRole {
+        &self.role
+    }
+
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+}
+
+#[derive(Deserialize)]
+struct RawJobOutput {
+    role: ArtifactRole,
+    description: String,
+}
+
+impl<'de> Deserialize<'de> for JobOutput {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = RawJobOutput::deserialize(d)?;
+        JobOutput::new(raw.role, raw.description).map_err(serde::de::Error::custom)
+    }
 }
 
 /// Shared job record across CLI, MCP, attached clients, and plugins (`docs/ARCHITECTURE.md` §18).
@@ -90,6 +130,8 @@ pub struct JobRecord {
     pub owner: Principal,
     pub origin: OriginChain,
     pub op: OpId,
+    #[serde(default)]
+    pub scope: CapturedScope,
     #[serde(default)]
     pub base_docs: Vec<DocHandle>,
     #[serde(default)]
@@ -113,9 +155,21 @@ impl JobRecord {
         plugins
     }
 
-    /// Re-verifies cancellation, deadline, machine policy, live grants across `{owner} ∪ origin`,
+    /// Re-verifies job state, cancellation, deadline, machine policy, live grants across
+    /// `{owner} ∪ origin` using the job's own captured [`CapturedScope`], document scope membership,
     /// and every base document revision before committing an asynchronous job's results.
     pub fn verify_before_commit<H: DispatchHost>(&self, host: &H, inv_for_cancel: &Invocation) -> Result<(), OpError> {
+        match self.state {
+            JobState::Cancelled => return Err(OpError::Cancelled),
+            JobState::Failed => {
+                return Err(self.error.clone().unwrap_or_else(|| OpError::ExecutionFailed("the job already failed".to_string())));
+            }
+            JobState::Succeeded => {
+                return Err(OpError::ExecutionFailed("the job has already completed".to_string()));
+            }
+            JobState::Queued | JobState::Running => {}
+        }
+
         if host.is_cancelled(inv_for_cancel) {
             return Err(OpError::Cancelled);
         }
@@ -132,7 +186,7 @@ impl JobRecord {
 
         let plugins = self.job_plugin_principals();
         if !plugins.is_empty() {
-            let scope_caps = inv_for_cancel.scope().project_capabilities();
+            let scope_caps = self.scope.project_capabilities();
             let host_caps = host.host_capabilities();
             let grants = host.grants();
 
@@ -154,6 +208,7 @@ impl JobRecord {
                 if !missing.is_empty() {
                     return Err(OpError::Denied(DenyReason::missing_permissions(&plugin.app, &plugin.package, missing)));
                 }
+                check_document_targets_parts(&self.scope, &self.required_caps, &self.base_docs, &[], &effective)?;
             }
         }
 
@@ -280,6 +335,13 @@ mod tests {
         assert!(serde_json::from_str::<JobProgress>(r#"{"fraction": 1.5}"#).is_err());
         assert!(serde_json::from_str::<JobProgress>(r#"{"fraction": -0.1}"#).is_err());
 
+        // Regression (T4): hostile bidi/control text in JobProgress.message and JobOutput.description is rejected.
+        assert!(JobProgress::new(Some(0.5), Some("bad\u{202e}msg".to_string())).is_err());
+        assert!(JobProgress::new(Some(0.5), Some("bad\x1b[31m".to_string())).is_err());
+        assert!(serde_json::from_str::<JobProgress>(r#"{"fraction": 0.5, "message": "bad\u{202e}msg"}"#).is_err());
+        assert!(JobOutput::new(ArtifactRole::new("export.video").unwrap(), "bad\u{202e}clip.mp4").is_err());
+        assert!(serde_json::from_str::<JobOutput>(r#"{"role": "export.video", "description": "bad\u{200b}clip.mp4"}"#).is_err());
+
         // JobRecord ignores unknown fields on deserialize.
         let raw = r#"{
             "id": 9,
@@ -296,7 +358,7 @@ mod tests {
         }"#;
         let rec: JobRecord = serde_json::from_str(raw).unwrap();
         assert_eq!(rec.id, JobId(9));
-        assert_eq!(rec.outputs, vec![JobOutput { role: ArtifactRole::new("export.video").unwrap(), description: "clip.mp4".to_string() }]);
+        assert_eq!(rec.outputs, vec![JobOutput::new(ArtifactRole::new("export.video").unwrap(), "clip.mp4").unwrap()]);
     }
 
     #[test]
@@ -325,6 +387,11 @@ mod tests {
             owner: Principal::Plugin(Box::new(p_b.clone())),
             origin: OriginChain::from_vec(vec![Principal::Plugin(Box::new(p_a.clone()))]).unwrap(),
             op: OpId::new("timeline.render").unwrap(),
+            scope: CapturedScope {
+                doc: Some(DocHandle::new(DocId(1), DocRevision(5))),
+                open_docs: std::collections::BTreeSet::from([DocId(1), DocId(2)]),
+                ..CapturedScope::default()
+            },
             base_docs: vec![DocHandle::new(DocId(1), DocRevision(5)), DocHandle::new(DocId(2), DocRevision(8))],
             required_caps: CapabilitySet::from_iter([Permission::parse("document.edit.all").unwrap()]),
             state: JobState::Running,
@@ -369,9 +436,46 @@ mod tests {
         host.policy.denied_ops.clear();
 
         // 4. Ancestor plugin grant revoked fails with GrantRevokedOrStale (ExitCode::NotPermittedOrMissingPlugin).
-        host.grants.0.insert((app, pkg_a.clone()), grant(pkg_a.as_str(), &["document.edit.all"], 1, true));
+        host.grants.0.insert((app.clone(), pkg_a.clone()), grant(pkg_a.as_str(), &["document.edit.all"], 1, true));
         let err = job.verify_before_commit(&host, &inv).unwrap_err();
         assert_eq!(err, OpError::Denied(DenyReason::GrantRevokedOrStale));
         assert_eq!(err.exit_code(), ExitCode::NotPermittedOrMissingPlugin);
+        host.grants.0.insert((app.clone(), pkg_a.clone()), grant(pkg_a.as_str(), &["document.edit.all"], 1, false));
+
+        // 5. Regression (Fix 4a): Terminal JobState values fail even if host.is_cancelled is false.
+        let mut cancelled_job = job.clone();
+        cancelled_job.state = JobState::Cancelled;
+        assert_eq!(cancelled_job.verify_before_commit(&host, &inv), Err(OpError::Cancelled));
+
+        let mut succeeded_job = job.clone();
+        succeeded_job.state = JobState::Succeeded;
+        assert!(matches!(succeeded_job.verify_before_commit(&host, &inv), Err(OpError::ExecutionFailed(_))));
+
+        // 6. Regression (Fix 4b): verify_before_commit uses job.scope (not caller-supplied inv_for_cancel.scope),
+        //    so a minimal cancel invocation still succeeds AND a widened cancel invocation cannot bypass scope!
+        let minimal_cancel_inv = Invocation::new(Principal::Gui, OriginChain::empty(), CapturedScope::default()).with_deadline_ms(500);
+        assert_eq!(job.verify_before_commit(&host, &minimal_cancel_inv), Ok(()));
+
+        // 7. Regression (Fix 4c): base_docs outside plugin's effective document scope (e.g. CurrentDocument vs doc 2) fail OutOfScope!
+        let p_cur = plugin(pkg_a.as_str(), &["document.edit.current"], 1);
+        host.grants.0.insert((app, pkg_a.clone()), grant(pkg_a.as_str(), &["document.edit.current"], 1, false));
+        let cur_job = JobRecord {
+            id: JobId(43),
+            owner: Principal::Plugin(Box::new(p_cur)),
+            origin: OriginChain::empty(),
+            op: OpId::new("timeline.render").unwrap(),
+            scope: CapturedScope {
+                doc: Some(DocHandle::new(DocId(1), DocRevision(5))),
+                open_docs: std::collections::BTreeSet::from([DocId(1), DocId(2)]),
+                ..CapturedScope::default()
+            },
+            base_docs: vec![DocHandle::new(DocId(1), DocRevision(5)), DocHandle::new(DocId(2), DocRevision(8))],
+            required_caps: CapabilitySet::from_iter([Permission::parse("document.edit.current").unwrap()]),
+            state: JobState::Running,
+            progress: JobProgress::new(Some(0.9), None).unwrap(),
+            outputs: Vec::new(),
+            error: None,
+        };
+        assert_eq!(cur_job.verify_before_commit(&host, &minimal_cancel_inv), Err(OpError::Denied(DenyReason::OutOfScope)));
     }
 }

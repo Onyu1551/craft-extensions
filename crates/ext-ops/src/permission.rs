@@ -72,6 +72,7 @@ pub enum DocumentScope {
     Selection,
     CurrentDocument,
     AllOpenDocuments,
+    /// App-defined sub-scope of the current document (hosts must still filter objects to the named scope).
     AppScoped(AppScopeName),
 }
 

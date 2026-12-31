@@ -12,15 +12,15 @@
 //! - On commit, post-commit events are dispatched FIRST, followed by fail-fast Outbox flushing whose
 //!   partial-failure details are returned in [`EffectReport`] with `committed: true`.
 
-use crate::auth::{ResolvedRequest, authorize_resolved, check_exposure};
+use crate::auth::{ResolvedRequest, authorize_resolved, check_exposure, check_file_targets_slice};
 use crate::descriptor::{DescriptorError, OpDescriptor, OpKind};
 use crate::error::{DenyReason, OpError};
 use crate::grant::{GrantLookup, InteractionStyle, compute_effective_authority, effective_missing_required};
-use crate::handle::{DocId, DocRevision};
+use crate::handle::{DocId, DocRevision, FileTarget};
 use crate::id::OpId;
 use crate::invocation::{CapturedScope, Invocation, TxnId, validate_control_json};
 use crate::job::{JobId, JobRecord};
-use crate::permission::{CapabilitySet, MachinePolicy};
+use crate::permission::{CapabilitySet, FileAccess, MachinePolicy};
 use crate::principal::{MAX_ORIGIN_DEPTH, PluginPrincipal, Principal};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -109,11 +109,14 @@ pub trait JsonOpHandler<H: DispatchHost> {
 
 type JsonPreflight<H> = (Arc<dyn JsonOpHandler<H>>, serde_json::Value, ResolvedRequest);
 
+#[derive(Clone)]
 struct PreCommitCheck {
     op_id: OpId,
     plugins: Vec<PluginPrincipal>,
     scope: CapturedScope,
     required_caps: CapabilitySet,
+    target_files: Vec<(FileAccess, FileTarget)>,
+    deadline_ms: Option<u64>,
 }
 
 struct ActiveTxn<E, Ev> {
@@ -131,13 +134,23 @@ pub struct Dispatcher<H: DispatchHost> {
     host: H,
     json_handlers: BTreeMap<OpId, Arc<dyn JsonOpHandler<H>>>,
     active_txn: Option<ActiveTxn<H::Effect, H::Event>>,
+    batch_depth: usize,
+    batch_standalone_checks: Vec<PreCommitCheck>,
     standalone_outbox: Vec<OutboxItem<H::Effect>>,
     standalone_events: Vec<H::Event>,
 }
 
 impl<H: DispatchHost> Dispatcher<H> {
     pub fn new(host: H) -> Self {
-        Self { host, json_handlers: BTreeMap::new(), active_txn: None, standalone_outbox: Vec::new(), standalone_events: Vec::new() }
+        Self {
+            host,
+            json_handlers: BTreeMap::new(),
+            active_txn: None,
+            batch_depth: 0,
+            batch_standalone_checks: Vec::new(),
+            standalone_outbox: Vec::new(),
+            standalone_events: Vec::new(),
+        }
     }
 
     pub fn host(&self) -> &H {
@@ -198,8 +211,9 @@ impl<H: DispatchHost> Dispatcher<H> {
             }
         };
 
-        let check = Self::capture_pre_commit_check(inv, desc.id(), &resolved.required_caps);
-        let opened_here = self.ensure_txn_if_needed(inv, desc.display_name(), desc.kind() == OpKind::Edit, check)?;
+        let check = Self::capture_pre_commit_check(inv, desc.id(), &resolved);
+        let deferred_to_batch = self.batch_depth > 0;
+        let opened_here = self.ensure_txn_if_needed(inv, desc.display_name(), desc.kind() == OpKind::Edit, check.clone())?;
         let exec_inv = self.invocation_with_active_txn(inv);
         let was_in_txn = self.active_txn.is_some();
 
@@ -209,26 +223,25 @@ impl<H: DispatchHost> Dispatcher<H> {
         let exec_res = op.execute(self, &exec_inv, args);
         match exec_res {
             Ok(value) => {
-                if opened_here {
+                if opened_here && !deferred_to_batch {
                     let effects = self.commit_top_level_txn(inv)?;
                     Ok(Outcome { value, committed: true, queued: false, effects })
                 } else if was_in_txn {
                     let queued = matches!(desc.kind(), OpKind::Effect | OpKind::Job);
                     Ok(Outcome { value, committed: false, queued, effects: EffectReport::default() })
+                } else if deferred_to_batch {
+                    self.batch_standalone_checks.push(check);
+                    let queued = matches!(desc.kind(), OpKind::Effect | OpKind::Job);
+                    Ok(Outcome { value, committed: false, queued, effects: EffectReport::default() })
                 } else {
-                    let effects = self.flush_standalone(
-                        inv,
-                        &Self::capture_pre_commit_check(inv, desc.id(), &resolved.required_caps),
-                        standalone_outbox_mark,
-                        standalone_events_mark,
-                    )?;
+                    let effects = self.flush_standalone(inv, &check, standalone_outbox_mark, standalone_events_mark)?;
                     Ok(Outcome { value, committed: false, queued: false, effects })
                 }
             }
             Err(err) => {
                 self.standalone_outbox.truncate(standalone_outbox_mark);
                 self.standalone_events.truncate(standalone_events_mark);
-                if opened_here {
+                if opened_here && !deferred_to_batch {
                     self.rollback_top_level_txn();
                 } else {
                     self.poison_if_in_txn(&err);
@@ -240,7 +253,7 @@ impl<H: DispatchHost> Dispatcher<H> {
 
     /// Control-plane JSON entry point (CLI, MCP, automation, plugins).
     pub fn execute_json(&mut self, inv: &Invocation, op_id: &OpId, raw_args: &[u8]) -> Result<Outcome<serde_json::Value>, OpError> {
-        self.execute_json_inner(inv, op_id, raw_args, false)
+        self.execute_json_inner(inv, op_id, raw_args, self.batch_depth > 0)
     }
 
     /// Executes a sequence of control-plane operations under one [`Invocation`] and one shared
@@ -251,29 +264,76 @@ impl<H: DispatchHost> Dispatcher<H> {
             return Err(err);
         }
 
-        let owns_batch_txn = self.active_txn.is_none();
+        let owns_batch_txn = self.active_txn.is_none() && self.batch_depth == 0;
+        let batch_outbox_mark = self.standalone_outbox.len();
+        let batch_events_mark = self.standalone_events.len();
+        let batch_checks_mark = self.batch_standalone_checks.len();
+
+        self.batch_depth += 1;
         let mut results = Vec::with_capacity(steps.len());
+        let mut step_err: Option<OpError> = None;
 
         for &(op_id, raw_args) in steps {
-            match self.execute_json_inner(inv, op_id, raw_args, owns_batch_txn) {
+            if let Some(txn) = self.active_txn.as_ref()
+                && txn.poisoned
+            {
+                let detail = txn.poison_reason.as_ref().map_or_else(|| "a nested action failed".to_string(), ToString::to_string);
+                step_err = Some(OpError::TransactionFailed(detail));
+                break;
+            }
+            match self.execute_json_inner(inv, op_id, raw_args, true) {
                 Ok(outcome) => results.push(outcome.value),
                 Err(err) => {
-                    if owns_batch_txn {
-                        self.rollback_top_level_txn();
-                    } else {
-                        self.poison_if_in_txn(&err);
-                    }
-                    return Err(err);
+                    step_err = Some(err);
+                    break;
                 }
             }
         }
+        self.batch_depth -= 1;
+
+        if let Some(err) = step_err {
+            if owns_batch_txn {
+                self.standalone_outbox.truncate(batch_outbox_mark);
+                self.standalone_events.truncate(batch_events_mark);
+                self.batch_standalone_checks.truncate(batch_checks_mark);
+                self.rollback_top_level_txn();
+            } else {
+                self.poison_if_in_txn(&err);
+            }
+            return Err(err);
+        }
 
         if owns_batch_txn {
-            if self.active_txn.is_some() {
+            let buffered_outbox: Vec<OutboxItem<H::Effect>> = self.standalone_outbox.drain(batch_outbox_mark..).collect();
+            let buffered_events: Vec<H::Event> = self.standalone_events.drain(batch_events_mark..).collect();
+            let buffered_checks: Vec<PreCommitCheck> = self.batch_standalone_checks.drain(batch_checks_mark..).collect();
+
+            if let Some(txn) = self.active_txn.as_mut() {
+                if !buffered_outbox.is_empty() {
+                    let mut combined = buffered_outbox;
+                    combined.append(&mut txn.outbox);
+                    txn.outbox = combined;
+                }
+                if !buffered_events.is_empty() {
+                    let mut combined = buffered_events;
+                    combined.append(&mut txn.events);
+                    txn.events = combined;
+                }
+                txn.commit_checks.extend(buffered_checks);
                 let effects = self.commit_top_level_txn(inv)?;
                 Ok(BatchOutcome { step_results: results, committed: true, effects })
-            } else {
+            } else if buffered_outbox.is_empty() && buffered_events.is_empty() {
                 Ok(BatchOutcome { step_results: results, committed: false, effects: EffectReport::default() })
+            } else {
+                self.check_step0(inv)?;
+                for check in &buffered_checks {
+                    self.verify_pre_commit_check(check)?;
+                }
+                for event in buffered_events {
+                    self.host.emit_post_commit_event(event);
+                }
+                let effects = self.flush_outbox_fail_fast(buffered_outbox, false);
+                Ok(BatchOutcome { step_results: results, committed: false, effects })
             }
         } else {
             Ok(BatchOutcome { step_results: results, committed: false, effects: EffectReport::default() })
@@ -297,10 +357,10 @@ impl<H: DispatchHost> Dispatcher<H> {
         };
 
         let desc = handler.descriptor();
-        let check = Self::capture_pre_commit_check(inv, desc.id(), &resolved.required_caps);
+        let check = Self::capture_pre_commit_check(inv, desc.id(), &resolved);
         let need_txn = desc.kind() == OpKind::Edit || (defer_txn_to_batch && matches!(desc.kind(), OpKind::Effect | OpKind::Job));
         let label = if defer_txn_to_batch { "Batch" } else { desc.display_name() };
-        let opened_here = self.ensure_txn_if_needed(inv, label, need_txn, check)?;
+        let opened_here = self.ensure_txn_if_needed(inv, label, need_txn, check.clone())?;
         let exec_inv = self.invocation_with_active_txn(inv);
         let was_in_txn = self.active_txn.is_some();
 
@@ -315,13 +375,12 @@ impl<H: DispatchHost> Dispatcher<H> {
                 } else if was_in_txn {
                     let queued = matches!(desc.kind(), OpKind::Effect | OpKind::Job);
                     Ok(Outcome { value, committed: false, queued, effects: EffectReport::default() })
+                } else if defer_txn_to_batch {
+                    self.batch_standalone_checks.push(check);
+                    let queued = matches!(desc.kind(), OpKind::Effect | OpKind::Job);
+                    Ok(Outcome { value, committed: false, queued, effects: EffectReport::default() })
                 } else {
-                    let effects = self.flush_standalone(
-                        inv,
-                        &Self::capture_pre_commit_check(inv, desc.id(), &resolved.required_caps),
-                        standalone_outbox_mark,
-                        standalone_events_mark,
-                    )?;
+                    let effects = self.flush_standalone(inv, &check, standalone_outbox_mark, standalone_events_mark)?;
                     Ok(Outcome { value, committed: false, queued: false, effects })
                 }
             }
@@ -404,16 +463,23 @@ impl<H: DispatchHost> Dispatcher<H> {
         Ok((handler, parsed, resolved))
     }
 
-    fn capture_pre_commit_check(inv: &Invocation, op_id: &OpId, required_caps: &CapabilitySet) -> PreCommitCheck {
+    fn capture_pre_commit_check(inv: &Invocation, op_id: &OpId, resolved: &ResolvedRequest) -> PreCommitCheck {
         PreCommitCheck {
             op_id: op_id.clone(),
             plugins: inv.active_plugin_principals().into_iter().cloned().collect(),
             scope: inv.scope().clone(),
-            required_caps: required_caps.clone(),
+            required_caps: resolved.required_caps.clone(),
+            target_files: resolved.target_files.clone(),
+            deadline_ms: inv.deadline_ms(),
         }
     }
 
     fn verify_pre_commit_check(&self, check: &PreCommitCheck) -> Result<(), OpError> {
+        if let Some(deadline) = check.deadline_ms
+            && self.host.now_ms() > deadline
+        {
+            return Err(OpError::TimedOut);
+        }
         let policy = self.host.machine_policy();
         if policy.denied_ops.contains(&check.op_id) {
             return Err(OpError::Denied(DenyReason::BlockedByPolicy));
@@ -443,6 +509,7 @@ impl<H: DispatchHost> Dispatcher<H> {
             if !missing.is_empty() {
                 return Err(OpError::Denied(DenyReason::missing_permissions(&plugin.app, &plugin.package, missing)));
             }
+            check_file_targets_slice(&check.scope, &check.target_files, &effective, policy)?;
         }
         Ok(())
     }
