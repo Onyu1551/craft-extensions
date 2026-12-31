@@ -135,6 +135,7 @@ pub struct Dispatcher<H: DispatchHost> {
     json_handlers: BTreeMap<OpId, Arc<dyn JsonOpHandler<H>>>,
     active_txn: Option<ActiveTxn<H::Effect, H::Event>>,
     batch_depth: usize,
+    batch_poisoned: Option<OpError>,
     batch_standalone_checks: Vec<PreCommitCheck>,
     standalone_outbox: Vec<OutboxItem<H::Effect>>,
     standalone_events: Vec<H::Event>,
@@ -147,6 +148,7 @@ impl<H: DispatchHost> Dispatcher<H> {
             json_handlers: BTreeMap::new(),
             active_txn: None,
             batch_depth: 0,
+            batch_poisoned: None,
             batch_standalone_checks: Vec::new(),
             standalone_outbox: Vec::new(),
             standalone_events: Vec::new(),
@@ -274,11 +276,8 @@ impl<H: DispatchHost> Dispatcher<H> {
         let mut step_err: Option<OpError> = None;
 
         for &(op_id, raw_args) in steps {
-            if let Some(txn) = self.active_txn.as_ref()
-                && txn.poisoned
-            {
-                let detail = txn.poison_reason.as_ref().map_or_else(|| "a nested action failed".to_string(), ToString::to_string);
-                step_err = Some(OpError::TransactionFailed(detail));
+            if let Some(poison_err) = self.batch_poison_error() {
+                step_err = Some(poison_err);
                 break;
             }
             match self.execute_json_inner(inv, op_id, raw_args, true) {
@@ -289,13 +288,19 @@ impl<H: DispatchHost> Dispatcher<H> {
                 }
             }
         }
+        if step_err.is_none()
+            && let Some(poison_err) = self.batch_poison_error()
+        {
+            step_err = Some(poison_err);
+        }
         self.batch_depth -= 1;
 
         if let Some(err) = step_err {
+            self.standalone_outbox.truncate(batch_outbox_mark);
+            self.standalone_events.truncate(batch_events_mark);
+            self.batch_standalone_checks.truncate(batch_checks_mark);
             if owns_batch_txn {
-                self.standalone_outbox.truncate(batch_outbox_mark);
-                self.standalone_events.truncate(batch_events_mark);
-                self.batch_standalone_checks.truncate(batch_checks_mark);
+                self.batch_poisoned = None;
                 self.rollback_top_level_txn();
             } else {
                 self.poison_if_in_txn(&err);
@@ -304,6 +309,7 @@ impl<H: DispatchHost> Dispatcher<H> {
         }
 
         if owns_batch_txn {
+            self.batch_poisoned = None;
             let buffered_outbox: Vec<OutboxItem<H::Effect>> = self.standalone_outbox.drain(batch_outbox_mark..).collect();
             let buffered_events: Vec<H::Event> = self.standalone_events.drain(batch_events_mark..).collect();
             let buffered_checks: Vec<PreCommitCheck> = self.batch_standalone_checks.drain(batch_checks_mark..).collect();
@@ -536,12 +542,28 @@ impl<H: DispatchHost> Dispatcher<H> {
         }
     }
 
+    fn batch_poison_error(&self) -> Option<OpError> {
+        if let Some(txn) = self.active_txn.as_ref()
+            && txn.poisoned
+        {
+            let detail = txn.poison_reason.as_ref().map_or_else(|| "a nested action failed".to_string(), ToString::to_string);
+            return Some(OpError::TransactionFailed(detail));
+        }
+        if let Some(ref err) = self.batch_poisoned {
+            return Some(OpError::TransactionFailed(err.to_string()));
+        }
+        None
+    }
+
     fn poison_if_in_txn(&mut self, err: &OpError) {
         if let Some(txn) = self.active_txn.as_mut() {
             txn.poisoned = true;
             if txn.poison_reason.is_none() {
                 txn.poison_reason = Some(err.clone());
             }
+        }
+        if self.batch_depth > 0 && self.batch_poisoned.is_none() {
+            self.batch_poisoned = Some(err.clone());
         }
     }
 

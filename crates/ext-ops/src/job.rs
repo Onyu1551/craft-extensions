@@ -189,6 +189,7 @@ impl JobRecord {
             let scope_caps = self.scope.project_capabilities();
             let host_caps = host.host_capabilities();
             let grants = host.grants();
+            let needs_clipboard = self.required_caps.iter().any(|p| matches!(p, crate::permission::Permission::Clipboard { .. }));
 
             for plugin in plugins {
                 if plugin.style != InteractionStyle::Session {
@@ -199,6 +200,14 @@ impl JobRecord {
                 };
                 if !grant.is_active_for(plugin.grant_generation, &plugin.release) {
                     return Err(OpError::Denied(DenyReason::GrantRevokedOrStale));
+                }
+                if needs_clipboard {
+                    if !policy.allow_plugin_clipboard {
+                        return Err(OpError::Denied(DenyReason::BlockedByPolicy));
+                    }
+                    if !self.scope.user_initiated_action {
+                        return Err(OpError::Denied(DenyReason::ClipboardRequiresUserAction));
+                    }
                 }
                 if !self.required_caps.apply_machine_policy(policy).satisfies(&self.required_caps) {
                     return Err(OpError::Denied(DenyReason::BlockedByPolicy));
@@ -477,5 +486,24 @@ mod tests {
             error: None,
         };
         assert_eq!(cur_job.verify_before_commit(&host, &minimal_cancel_inv), Err(OpError::Denied(DenyReason::OutOfScope)));
+
+        // 8. Regression (Self-Audit Bug 4): Clipboard job without user_initiated_action returns ClipboardRequiresUserAction.
+        let p_clip = plugin(pkg_a.as_str(), &["clipboard.read"], 1);
+        host.host_caps.insert(Permission::parse("clipboard.read").unwrap());
+        host.grants.0.insert((AppId::new("filmcraft").unwrap(), pkg_a), grant("io.github.alpha.one", &["clipboard.read"], 1, false));
+        let clip_job = JobRecord {
+            id: JobId(44),
+            owner: Principal::Plugin(Box::new(p_clip)),
+            origin: OriginChain::empty(),
+            op: OpId::new("clipboard.copy").unwrap(),
+            scope: CapturedScope { user_initiated_action: false, ..CapturedScope::default() },
+            base_docs: vec![],
+            required_caps: CapabilitySet::from_iter([Permission::parse("clipboard.read").unwrap()]),
+            state: JobState::Running,
+            progress: JobProgress::new(Some(0.5), None).unwrap(),
+            outputs: Vec::new(),
+            error: None,
+        };
+        assert_eq!(clip_job.verify_before_commit(&host, &minimal_cancel_inv), Err(OpError::Denied(DenyReason::ClipboardRequiresUserAction)));
     }
 }

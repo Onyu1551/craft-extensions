@@ -1162,3 +1162,164 @@ fn pre_commit_rechecks_target_files_policy_and_nested_deadlines() {
     assert_eq!(dispatcher2.host().rollback_txn_calls, 1);
     assert_eq!(dispatcher2.host().outbox_effects_run, 0);
 }
+
+struct QuerySwallowNestedQueryFailOp {
+    desc: OpDescriptor,
+    fail_query_id: OpId,
+}
+
+impl JsonOpHandler<MockHost> for QuerySwallowNestedQueryFailOp {
+    fn descriptor(&self) -> &OpDescriptor {
+        &self.desc
+    }
+
+    fn resolve_json(&self, _raw_args: &[u8]) -> Result<(serde_json::Value, ResolvedRequest), OpError> {
+        Ok((serde_json::json!({}), ResolvedRequest::default()))
+    }
+
+    fn execute_json(
+        &self,
+        dispatcher: &mut Dispatcher<MockHost>,
+        inv: &Invocation,
+        _parsed: serde_json::Value,
+    ) -> Result<serde_json::Value, OpError> {
+        dispatcher.queue_effect(MockEffect::Ok("must-not-flush-after-query-poison".to_string()));
+        let _swallowed = dispatcher.execute_json(inv, &self.fail_query_id, br#"{}"#);
+        Ok(serde_json::json!({"swallowed": true}))
+    }
+}
+
+struct QuerySwallowInnerBatchFailOp {
+    desc: OpDescriptor,
+    good_query_id: OpId,
+    fail_query_id: OpId,
+}
+
+impl JsonOpHandler<MockHost> for QuerySwallowInnerBatchFailOp {
+    fn descriptor(&self) -> &OpDescriptor {
+        &self.desc
+    }
+
+    fn resolve_json(&self, _raw_args: &[u8]) -> Result<(serde_json::Value, ResolvedRequest), OpError> {
+        Ok((serde_json::json!({}), ResolvedRequest::default()))
+    }
+
+    fn execute_json(
+        &self,
+        dispatcher: &mut Dispatcher<MockHost>,
+        inv: &Invocation,
+        _parsed: serde_json::Value,
+    ) -> Result<serde_json::Value, OpError> {
+        // Nested batch fails at step 2; outer Query swallows error.
+        let _swallowed = dispatcher.execute_batch(inv, &[(&self.good_query_id, br#"{}"#), (&self.fail_query_id, br#"{}"#)]);
+        Ok(serde_json::json!({"swallowed": true}))
+    }
+}
+
+struct GoodEffectQueryOp {
+    desc: OpDescriptor,
+}
+
+impl JsonOpHandler<MockHost> for GoodEffectQueryOp {
+    fn descriptor(&self) -> &OpDescriptor {
+        &self.desc
+    }
+
+    fn resolve_json(&self, _raw_args: &[u8]) -> Result<(serde_json::Value, ResolvedRequest), OpError> {
+        Ok((serde_json::json!({}), ResolvedRequest::default()))
+    }
+
+    fn execute_json(
+        &self,
+        dispatcher: &mut Dispatcher<MockHost>,
+        _inv: &Invocation,
+        _parsed: serde_json::Value,
+    ) -> Result<serde_json::Value, OpError> {
+        dispatcher.queue_effect(MockEffect::Ok("leaked-from-failed-inner-batch".to_string()));
+        Ok(serde_json::json!({"queued": true}))
+    }
+}
+
+#[test]
+fn batch_poisons_and_drops_buffers_even_before_any_edit_txn_opens() {
+    let mut dispatcher = Dispatcher::new(MockHost::new());
+    let fail_q = OpId::new("query.fail").unwrap();
+    let swallow_q = OpId::new("query.swallow").unwrap();
+    let good_q = OpId::new("query.good").unwrap();
+    let inner_batch_q = OpId::new("query.inner_batch").unwrap();
+
+    dispatcher
+        .register_json(Arc::new(AlwaysFailJsonOp {
+            desc: OpDescriptor::new(
+                fail_q.clone(),
+                "Fail Query",
+                OpKind::Query,
+                Marking::Normal,
+                Exposure::default_for(Marking::Normal, true, true, true),
+                Interaction::None,
+                OpVersion::new(Version::new(1, 0, 0)),
+            )
+            .unwrap(),
+        }))
+        .unwrap();
+
+    dispatcher
+        .register_json(Arc::new(QuerySwallowNestedQueryFailOp {
+            desc: OpDescriptor::new(
+                swallow_q.clone(),
+                "Swallow Query",
+                OpKind::Query,
+                Marking::Normal,
+                Exposure::default_for(Marking::Normal, true, true, true),
+                Interaction::None,
+                OpVersion::new(Version::new(1, 0, 0)),
+            )
+            .unwrap(),
+            fail_query_id: fail_q.clone(),
+        }))
+        .unwrap();
+
+    dispatcher
+        .register_json(Arc::new(GoodEffectQueryOp {
+            desc: OpDescriptor::new(
+                good_q.clone(),
+                "Good Query",
+                OpKind::Query,
+                Marking::Normal,
+                Exposure::default_for(Marking::Normal, true, true, true),
+                Interaction::None,
+                OpVersion::new(Version::new(1, 0, 0)),
+            )
+            .unwrap(),
+        }))
+        .unwrap();
+
+    dispatcher
+        .register_json(Arc::new(QuerySwallowInnerBatchFailOp {
+            desc: OpDescriptor::new(
+                inner_batch_q.clone(),
+                "Inner Batch Query",
+                OpKind::Query,
+                Marking::Normal,
+                Exposure::default_for(Marking::Normal, true, true, true),
+                Interaction::None,
+                OpVersion::new(Version::new(1, 0, 0)),
+            )
+            .unwrap(),
+            good_query_id: good_q.clone(),
+            fail_query_id: fail_q,
+        }))
+        .unwrap();
+
+    let inv = Invocation::new(Principal::Gui, OriginChain::empty(), CapturedScope::default());
+
+    // Case 1: Swallowed nested Query error before any Edit opens active_txn MUST still poison the batch and drop outbox!
+    let err1 = dispatcher.execute_batch(&inv, &[(&swallow_q, br#"{}"#)]).unwrap_err();
+    assert!(matches!(err1, OpError::TransactionFailed(_)));
+    assert_eq!(dispatcher.host().outbox_effects_run, 0);
+
+    // Case 2: Swallowed failing inner batch MUST truncate its buffered outbox and poison the outer batch!
+    let err2 = dispatcher.execute_batch(&inv, &[(&inner_batch_q, br#"{}"#), (&good_q, br#"{}"#)]).unwrap_err();
+    assert!(matches!(err2, OpError::TransactionFailed(_)));
+    assert_eq!(dispatcher.host().outbox_effects_run, 0);
+}

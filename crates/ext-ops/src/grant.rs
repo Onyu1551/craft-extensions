@@ -232,6 +232,9 @@ pub fn check_optional_consent(
     if !policy_allowed.satisfies(required) {
         return ConsentCheck::Denied(DenyReason::BlockedByPolicy);
     }
+    if !user_initiated && required.iter().any(|p| matches!(p, Permission::Clipboard { .. })) {
+        return ConsentCheck::Denied(DenyReason::ClipboardRequiresUserAction);
+    }
     let current_allowed = grant.permissions.apply_machine_policy(policy);
     let missing = current_allowed.missing_with_free_own_storage(required, policy.allow_plugin_own_storage);
     if missing.is_empty() {
@@ -240,7 +243,7 @@ pub fn check_optional_consent(
     if !user_initiated || !declared_optional.satisfies(&missing) {
         return ConsentCheck::Denied(DenyReason::missing_permissions(&grant.app, &grant.package, missing));
     }
-    let dangers = grant.permissions.union(&missing).danger_combinations();
+    let dangers = current_allowed.union(&missing).danger_combinations();
     ConsentCheck::NeedsConsent(ConsentRequest { app: grant.app.clone(), package: grant.package.clone(), requested: missing, dangers })
 }
 
@@ -418,5 +421,24 @@ mod tests {
         // Already satisfied => AlreadyGranted
         let already = CapabilitySet::from_iter([Permission::parse("document.read.selection").unwrap()]);
         assert_eq!(check_optional_consent(true, &grant, &declared_optional, &already, &policy), ConsentCheck::AlreadyGranted);
+
+        // Regression (Self-Audit Bug 3a): Clipboard requires user_initiated == true even if already granted!
+        let clip_grant = sample_grant(&["clipboard.read"], false);
+        let req_clip = CapabilitySet::from_iter([Permission::parse("clipboard.read").unwrap()]);
+        assert_eq!(
+            check_optional_consent(false, &clip_grant, &CapabilitySet::empty(), &req_clip, &policy),
+            ConsentCheck::Denied(DenyReason::ClipboardRequiresUserAction)
+        );
+        assert_eq!(check_optional_consent(true, &clip_grant, &CapabilitySet::empty(), &req_clip, &policy), ConsentCheck::AlreadyGranted);
+
+        // Regression (Self-Audit Bug 3b): Policy-blocked domains already in grant.permissions must not pollute danger warnings!
+        let blocked_domain = Domain::new("blocked.example.com").unwrap();
+        let grant_with_blocked = sample_grant(&["network.connect:blocked.example.com"], false);
+        let opt_read = CapabilitySet::from_iter([Permission::parse("document.read.selection").unwrap()]);
+        let policy_block_dom = MachinePolicy { blocked_domains: BTreeSet::from([blocked_domain]), ..MachinePolicy::default() };
+        match check_optional_consent(true, &grant_with_blocked, &opt_read, &opt_read, &policy_block_dom) {
+            ConsentCheck::NeedsConsent(req) => assert!(req.dangers.is_empty(), "blocked domain should not trigger danger: {:?}", req.dangers),
+            other => panic!("expected NeedsConsent, got {other:?}"),
+        }
     }
 }

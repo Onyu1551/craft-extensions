@@ -233,6 +233,47 @@ pub(crate) fn check_document_targets_parts(
         if !needed {
             continue;
         }
+        let requires_general = required_caps.iter().any(|p| {
+            matches!(
+                p,
+                Permission::Document {
+                    access: perm_access,
+                    scope: DocumentScope::Selection | DocumentScope::CurrentDocument | DocumentScope::AllOpenDocuments,
+                } if *perm_access == access
+            )
+        });
+        if !requires_general {
+            if !has_app_scoped_doc_access(effective, access, scope) {
+                return Err(OpError::Denied(DenyReason::OutOfScope));
+            }
+            if widest_general_doc_scope(effective, access) == Some(GeneralDocScope::AllOpenDocuments) {
+                for doc in target_docs {
+                    if !scope.open_docs.contains(&doc.id) {
+                        return Err(OpError::Denied(DenyReason::OutOfScope));
+                    }
+                }
+                for obj in target_objects {
+                    if !scope.open_docs.contains(&obj.doc) {
+                        return Err(OpError::Denied(DenyReason::OutOfScope));
+                    }
+                }
+            } else {
+                let Some(cur) = scope.doc else {
+                    return Err(OpError::Denied(DenyReason::OutOfScope));
+                };
+                for doc in target_docs {
+                    if doc.id != cur.id {
+                        return Err(OpError::Denied(DenyReason::OutOfScope));
+                    }
+                }
+                for obj in target_objects {
+                    if obj.doc != cur.id {
+                        return Err(OpError::Denied(DenyReason::OutOfScope));
+                    }
+                }
+            }
+            continue;
+        }
         match widest_general_doc_scope(effective, access) {
             Some(GeneralDocScope::AllOpenDocuments) => {
                 for doc in target_docs {
@@ -727,5 +768,30 @@ mod tests {
             authorize_resolved(&inv_app, &normal, &req_app_other_open, &grants, &host_caps_app, &policy),
             Err(OpError::Denied(DenyReason::OutOfScope))
         );
+
+        // 11. Regression (Self-Audit Bug 1): Monotonicity — holding BOTH AppScoped and Selection must STILL allow
+        //     an AppScoped-only operation targeting an unselected object in scope.doc!
+        let host_caps_both =
+            CapabilitySet::from_iter([Permission::parse(app_scope_perm).unwrap(), Permission::parse("document.edit.selection").unwrap()]);
+        grants.0.insert(
+            (AppId::new("filmcraft").unwrap(), pkg_a.clone()),
+            make_grant(pkg_a.as_str(), &[app_scope_perm, "document.edit.selection"], 2, rel, false),
+        );
+        let p_both = make_plugin(pkg_a.as_str(), InteractionStyle::Session, &[app_scope_perm, "document.edit.selection"], 2, rel);
+        let scope_both = CapturedScope {
+            doc: Some(doc1),
+            open_docs: BTreeSet::from([DocId(1), DocId(2)]),
+            selection: BTreeSet::from([obj_sel]),
+            app_scopes: BTreeSet::from([crate::id::AppScopeName::new("filmcraft:markers").unwrap()]),
+            ..CapturedScope::default()
+        };
+        let inv_both = Invocation::new(Principal::Plugin(Box::new(p_both)), OriginChain::empty(), scope_both);
+        let req_app_unselected_obj = ResolvedRequest {
+            required_caps: CapabilitySet::from_iter([Permission::parse(app_scope_perm).unwrap()]),
+            target_docs: vec![doc1],
+            target_objects: vec![obj_other],
+            ..ResolvedRequest::default()
+        };
+        assert!(authorize_resolved(&inv_both, &normal, &req_app_unselected_obj, &grants, &host_caps_both, &policy).is_ok());
     }
 }
